@@ -251,7 +251,7 @@ public sealed partial class MainWindow : Window
             activePort = settings.Port;
             activeModelLimit = settings.MaxLoadedModels;
             healthFailures = 0;
-            SetServiceState("running", $"服务运行中 · 127.0.0.1:{settings.Port}");
+            SetServiceState("running", $"服务运行中 · 0.0.0.0:{settings.Port}");
             StopServerButton.IsEnabled = true;
             _ = MonitorServiceAsync();
         }
@@ -504,7 +504,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var listener = new TcpListener(IPAddress.Loopback, (int)Port.Value);
+        var listener = new TcpListener(IPAddress.Any, (int)Port.Value);
         try
         {
             listener.ExclusiveAddressUse = true;

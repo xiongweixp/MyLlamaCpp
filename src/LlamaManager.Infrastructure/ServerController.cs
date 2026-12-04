@@ -114,7 +114,7 @@ public sealed class ServerController : IDisposable
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { LogLine?.Invoke("GPU 检测超时，使用服务程序默认设备。"); }
             catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
             { LogLine?.Invoke("GPU 检测失败，使用服务程序默认设备：" + ex.Message); }
-            var probe = new TcpListener(IPAddress.Loopback, settings.Port) { ExclusiveAddressUse = true };
+            var probe = new TcpListener(IPAddress.Any, settings.Port) { ExclusiveAddressUse = true };
             try { probe.Start(); }
             catch (SocketException) { throw new InvalidOperationException("端口已被占用，请选择其他端口。"); }
             finally { probe.Stop(); }
@@ -139,7 +139,7 @@ public sealed class ServerController : IDisposable
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
-            foreach (var argument in new[] { "--host", "127.0.0.1", "--port", settings.Port.ToString(), "--models-dir", settings.ModelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
+            foreach (var argument in new[] { "--host", "0.0.0.0", "--port", settings.Port.ToString(), "--models-dir", settings.ModelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
             if (gpu != null)
             {
                 info.ArgumentList.Add("--device");
