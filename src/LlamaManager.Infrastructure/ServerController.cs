@@ -105,6 +105,15 @@ public sealed class ServerController : IDisposable
                 process = null;
             }
             if (!File.Exists(settings.ServerExePath) || !Directory.Exists(settings.ModelsDirectory)) throw new InvalidOperationException("请先保存有效的服务程序和模型目录。");
+            ServerDeviceProbe.Device? gpu = null;
+            try
+            {
+                gpu = await ServerDeviceProbe.FindGpuAsync(settings.ServerExePath, token);
+                LogLine?.Invoke(gpu == null ? "未检测到受支持的 GPU，使用服务程序默认设备。" : $"自动选择 GPU：{gpu.Name} {gpu.Description}。");
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested) { LogLine?.Invoke("GPU 检测超时，使用服务程序默认设备。"); }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
+            { LogLine?.Invoke("GPU 检测失败，使用服务程序默认设备：" + ex.Message); }
             var probe = new TcpListener(IPAddress.Loopback, settings.Port) { ExclusiveAddressUse = true };
             try { probe.Start(); }
             catch (SocketException) { throw new InvalidOperationException("端口已被占用，请选择其他端口。"); }
@@ -131,6 +140,13 @@ public sealed class ServerController : IDisposable
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
             foreach (var argument in new[] { "--host", "127.0.0.1", "--port", settings.Port.ToString(), "--models-dir", settings.ModelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
+            if (gpu != null)
+            {
+                info.ArgumentList.Add("--device");
+                info.ArgumentList.Add(gpu.Name);
+                var openVinoDevice = ServerDeviceProbe.OpenVinoDevice(gpu);
+                if (openVinoDevice != null) info.Environment["GGML_OPENVINO_DEVICE"] = openVinoDevice;
+            }
             if (profiles.Count == 0 && settings.ContextSize > 0)
             {
                 info.ArgumentList.Add("--ctx-size");

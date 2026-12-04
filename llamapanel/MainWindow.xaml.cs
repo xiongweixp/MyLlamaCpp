@@ -786,7 +786,7 @@ public sealed partial class MainWindow : Window
                 DsparkDraftModelPath = EnableDspark.IsOn ? draftPath : null });
             ShowModelConfigMessage(InfoBarSeverity.Success, "配置已保存", "将在下次启动服务时使用。");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
         {
             ShowModelConfigMessage(InfoBarSeverity.Error, "保存失败", "请检查配置文件和目录访问权限。");
         }

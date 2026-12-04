@@ -1,5 +1,7 @@
 # M0 llama-server compatibility investigation
 
+The manager probes the configured server with `--list-devices` before startup. It selects a CUDA, ROCm/HIP, or OpenVINO GPU from that executable's reported devices, preferring a discrete GPU over an OpenVINO iGPU and then the most free memory. For OpenVINO it sets `GGML_OPENVINO_DEVICE` on the router process, inherited by its model processes. CPU and NPU entries are excluded from automatic selection. If probing fails or finds no supported GPU, automatic selection uses the server's default device. Existing global and per-model GPU layer settings still apply, including zero layers. A matching server build and working GPU drivers are required; this does not install a backend. Multiple GPUs are not combined automatically.
+
 Status: **M0 incomplete**. One supplied build has been inspected; the second build and model-dependent experiments remain pending.
 
 ## Supplied build: initial observations

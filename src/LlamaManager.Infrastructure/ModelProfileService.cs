@@ -51,8 +51,9 @@ public sealed class ModelProfileService(string directory)
             var profiles = await LoadCoreAsync(token);
             if (profiles.Any(p => !string.Equals(p.ModelPath, profile.ModelPath, StringComparison.OrdinalIgnoreCase) && string.Equals(p.Name, profile.Name, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException("模型名称与其他配置重复。");
+            profile.Device = profiles.FirstOrDefault(p => string.Equals(p.ModelPath, profile.ModelPath, StringComparison.OrdinalIgnoreCase))?.Device;
             profiles.RemoveAll(p => string.Equals(p.ModelPath, profile.ModelPath, StringComparison.OrdinalIgnoreCase));
-            if (profile.ContextSize.HasValue || profile.GpuLayers.HasValue || !string.IsNullOrWhiteSpace(profile.DsparkDraftModelPath)) profiles.Add(profile);
+            if (profile.ContextSize.HasValue || profile.GpuLayers.HasValue || !string.IsNullOrWhiteSpace(profile.Device) || !string.IsNullOrWhiteSpace(profile.DsparkDraftModelPath)) profiles.Add(profile);
             Directory.CreateDirectory(directory);
             temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
