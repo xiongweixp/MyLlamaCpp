@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LlamaManager.Domain\LlamaManager.Domain.csproj" />
+    <ProjectReference Include="..\LlamaManager.Core\LlamaManager.Core.csproj" />
+    <ProjectReference Include="..\LlamaManager.Interop\LlamaManager.Interop.csproj" />
+  </ItemGroup>
+</Project>

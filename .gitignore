@@ -1,0 +1,29 @@
+# Visual Studio and user-specific settings
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# .NET build and packaging output
+**/bin/
+**/obj/
+**/Debug/
+**/Release/
+**/x64/
+**/x86/
+**/ARM64/
+**/AppPackages/
+**/BundleArtifacts/
+**/Generated Files/
+**/TestResults/
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
+*.pfx
+
+# Local measurements, logs, and model weights
+/test-results/
+*.log
+*.gguf

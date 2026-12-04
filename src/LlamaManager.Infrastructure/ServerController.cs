@@ -1,0 +1,268 @@
+using System.Diagnostics;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Net;
+using System.Net.Sockets;
+using System.Collections.Concurrent;
+using LlamaManager.Domain;
+using LlamaManager.Interop;
+
+namespace LlamaManager.Infrastructure;
+
+public sealed class ServerController : IDisposable
+{
+    private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly HttpClient client = new(new HttpClientHandler { UseProxy = false });
+    private readonly string dataDirectory;
+    private string? sessionPreset;
+    private Process? process;
+    private ProcessJob? job;
+    private ServerLogWriter? logWriter;
+    private Task? stdoutReader;
+    private Task? stderrReader;
+    private int port;
+    private bool stopping;
+    private readonly ConcurrentQueue<string> recentOutput = new();
+    public event Action<string>? LogLine;
+    public event Action? UnexpectedExit;
+    public string? CurrentLogPath => logWriter?.CurrentPath;
+    public bool IsRunning => process is { HasExited: false };
+
+    public async Task CheckHealthAsync(CancellationToken token = default)
+    {
+        if (!IsRunning) throw new InvalidOperationException("服务未运行。");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        using var response = await client.GetAsync($"http://127.0.0.1:{port}/health", timeout.Token);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task<IReadOnlyDictionary<string, string>> GetModelStatesAsync(CancellationToken token = default)
+    {
+        if (!IsRunning) throw new InvalidOperationException("服务未运行。");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        using var response = await client.GetAsync($"http://127.0.0.1:{port}/models", timeout.Token);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+        var states = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var model in json.RootElement.GetProperty("data").EnumerateArray())
+        {
+            var id = model.GetProperty("id").GetString();
+            if (id == null) continue;
+            var status = model.GetProperty("status");
+            states[id] = status.TryGetProperty("failed", out var failed) && failed.ValueKind == JsonValueKind.True
+                ? "failed" : status.GetProperty("value").GetString() ?? "unknown";
+        }
+        return states;
+    }
+
+    public async Task SetModelLoadedAsync(string name, bool load, CancellationToken token = default)
+    {
+        if (!IsRunning) throw new InvalidOperationException("服务未运行。");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var response = await client.PostAsJsonAsync($"http://127.0.0.1:{port}/models/{(load ? "load" : "unload")}", new { model = name }, timeout.Token);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"服务返回 HTTP {(int)response.StatusCode}：{await response.Content.ReadAsStringAsync(timeout.Token)}");
+    }
+
+    public async Task<(int? Context, int? Slots)> GetModelPropertiesAsync(string name, CancellationToken token = default)
+    {
+        if (!IsRunning) throw new InvalidOperationException("服务未运行。");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        using var response = await client.GetAsync($"http://127.0.0.1:{port}/props?model={Uri.EscapeDataString(name)}", timeout.Token);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+        var root = json.RootElement;
+        int? context = root.TryGetProperty("default_generation_settings", out var generation) &&
+            generation.ValueKind == JsonValueKind.Object && generation.TryGetProperty("n_ctx", out var ctx) && ctx.TryGetInt32(out var c) ? c : null;
+        int? slots = root.TryGetProperty("total_slots", out var total) && total.TryGetInt32(out var n) ? n : null;
+        return (context, slots);
+    }
+
+    public ServerController(string? dataDirectory = null)
+    {
+        this.dataDirectory = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LlamaManager");
+    }
+
+    public async Task StartAsync(AppSettings settings, CancellationToken token = default)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            if (IsRunning) return;
+            recentOutput.Clear();
+            job?.Dispose();
+            job = null;
+            if (process != null)
+            {
+                process.Exited -= OnExited;
+                await FinishLogAsync();
+                process.Dispose();
+                process = null;
+            }
+            if (!File.Exists(settings.ServerExePath) || !Directory.Exists(settings.ModelsDirectory)) throw new InvalidOperationException("请先保存有效的服务程序和模型目录。");
+            var probe = new TcpListener(IPAddress.Loopback, settings.Port) { ExclusiveAddressUse = true };
+            try { probe.Start(); }
+            catch (SocketException) { throw new InvalidOperationException("端口已被占用，请选择其他端口。"); }
+            finally { probe.Stop(); }
+            var directory = dataDirectory;
+            Directory.CreateDirectory(directory);
+            var preset = Path.Combine(directory, "presets.ini");
+            if (!File.Exists(preset)) await File.WriteAllTextAsync(preset, "[*]\n", new UTF8Encoding(false), token);
+            var profiles = await new ModelProfileService(directory).LoadAsync(token);
+            if (profiles.Count > 0)
+            {
+                var existingPreset = (await File.ReadAllTextAsync(preset, token)).Trim().TrimStart('\uFEFF');
+                if (existingPreset != "[*]" && existingPreset.Length != 0)
+                    throw new InvalidOperationException("现有预设包含自定义内容，无法与模型配置安全合并。请先备份并处理该预设文件。");
+                var generated = ModelProfileService.RenderPreset(profiles, settings);
+                preset = Path.Combine(directory, "session-preset-" + Guid.NewGuid().ToString("N") + ".ini");
+                await File.WriteAllTextAsync(preset, generated, new UTF8Encoding(false), token);
+                sessionPreset = preset;
+            }
+            var info = new ProcessStartInfo(settings.ServerExePath)
+            {
+                WorkingDirectory = directory, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
+            };
+            foreach (var argument in new[] { "--host", "127.0.0.1", "--port", settings.Port.ToString(), "--models-dir", settings.ModelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
+            if (profiles.Count == 0 && settings.ContextSize > 0)
+            {
+                info.ArgumentList.Add("--ctx-size");
+                info.ArgumentList.Add(settings.ContextSize.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            if (profiles.Count == 0 && settings.GpuLayers is int layers)
+            {
+                info.ArgumentList.Add("--gpu-layers");
+                info.ArgumentList.Add(layers.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            if (settings.IdleUnloadSeconds > 0)
+            {
+                info.ArgumentList.Add("--sleep-idle-seconds");
+                info.ArgumentList.Add(settings.IdleUnloadSeconds.ToString());
+            }
+            var newJob = new ProcessJob();
+            var newProcess = new Process { StartInfo = info, EnableRaisingEvents = true };
+            bool started = false;
+            try
+            {
+                if (!newProcess.Start()) throw new InvalidOperationException("无法启动服务程序。");
+                started = true;
+                try { newJob.Assign(newProcess); }
+                catch { newProcess.Kill(true); await newProcess.WaitForExitAsync(CancellationToken.None); throw; }
+                process = newProcess;
+                job = newJob;
+                port = settings.Port;
+                stopping = false;
+                newProcess.Exited += OnExited;
+                var sink = new ServerLogWriter(Path.Combine(directory, "logs"));
+                sink.WriteFailed += message => LogLine?.Invoke("日志写入失败，请检查磁盘空间和权限：" + message);
+                logWriter = sink;
+                var stdout = stdoutReader = ReadLinesAsync(newProcess.StandardOutput, sink, "stdout");
+                var stderr = stderrReader = ReadLinesAsync(newProcess.StandardError, sink, "stderr");
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(60));
+                while (true)
+                {
+                    timeout.Token.ThrowIfCancellationRequested();
+                    if (newProcess.HasExited)
+                    {
+                        await Task.WhenAll(stdout, stderr);
+                        var details = string.Join("\n", recentOutput.TakeLast(8));
+                        throw new InvalidOperationException($"服务退出（代码 {newProcess.ExitCode}）。{(details.Length == 0 ? "未收到进程输出。" : "\n" + details)}");
+                    }
+                    try
+                    {
+                        using var health = await client.GetAsync($"http://127.0.0.1:{port}/health", timeout.Token);
+                        using var models = await client.GetAsync($"http://127.0.0.1:{port}/models", timeout.Token);
+                        if (health.IsSuccessStatusCode && models.IsSuccessStatusCode) break;
+                    }
+                    catch (HttpRequestException) { }
+                    await Task.Delay(500, timeout.Token);
+                }
+            }
+            catch
+            {
+                stopping = true;
+                newJob.Dispose();
+                if (started && !newProcess.HasExited) await newProcess.WaitForExitAsync(CancellationToken.None);
+                await FinishLogAsync();
+                newProcess.Dispose();
+                process = null; job = null;
+                DeleteSessionPreset();
+                throw;
+            }
+        }
+        finally { gate.Release(); }
+    }
+
+    public async Task StopAsync(CancellationToken token = default)
+    {
+        await gate.WaitAsync(token);
+        try
+        {
+            if (process == null) return;
+            stopping = true;
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                using var models = await client.GetAsync($"http://127.0.0.1:{port}/models", timeout.Token);
+                using var json = JsonDocument.Parse(await models.Content.ReadAsStringAsync(timeout.Token));
+                foreach (var model in json.RootElement.GetProperty("data").EnumerateArray())
+                {
+                    var state = model.GetProperty("status").GetProperty("value").GetString();
+                    if (state is "loaded" or "loading" or "sleeping")
+                        await client.PostAsJsonAsync($"http://127.0.0.1:{port}/models/unload", new { model = model.GetProperty("id").GetString() }, timeout.Token);
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException) { LogLine?.Invoke("停止时无法卸载模型：" + ex.Message); }
+            finally
+            {
+                job?.Dispose(); job = null;
+                if (!process.HasExited) await process.WaitForExitAsync(CancellationToken.None);
+                await FinishLogAsync();
+                process.Exited -= OnExited;
+                process.Dispose(); process = null;
+                DeleteSessionPreset();
+            }
+        }
+        finally { gate.Release(); }
+    }
+
+
+    private async Task ReadLinesAsync(StreamReader reader, ServerLogWriter sink, string stream)
+    {
+        try
+        {
+            while (await reader.ReadLineAsync() is { } line)
+            {
+                recentOutput.Enqueue(line);
+                while (recentOutput.Count > 100) recentOutput.TryDequeue(out _);
+                sink.Append($"{DateTimeOffset.Now:O} [{stream}] {line}");
+                LogLine?.Invoke(line);
+            }
+        }
+        catch (ObjectDisposedException) { }
+        catch (IOException) { }
+    }
+    private async Task FinishLogAsync()
+    {
+        if (stdoutReader != null && stderrReader != null) await Task.WhenAll(stdoutReader, stderrReader);
+        stdoutReader = null;
+        stderrReader = null;
+        if (logWriter != null) await logWriter.CompleteAsync();
+    }
+    private void OnExited(object? sender, EventArgs e) { if (!stopping) UnexpectedExit?.Invoke(); }
+    private void DeleteSessionPreset()
+    {
+        if (sessionPreset == null) return;
+        try { File.Delete(sessionPreset); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        sessionPreset = null;
+    }
+    public void Dispose() { stopping = true; job?.Dispose(); _ = FinishLogAsync(); process?.Dispose(); DeleteSessionPreset(); }
+}

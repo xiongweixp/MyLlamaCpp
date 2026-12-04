@@ -1,0 +1,29 @@
+{
+ "A_gradient_llama": {
+  "url": "https://www.aibana.art/api/v1/static/users/1/generated/2026-12-03/pro_1796264811277_tm1o.png",
+  "file": "/home/xiongweixp/projects/llama-manager/assets/icon-src/A_gradient_llama.png",
+  "mode": {
+   "code": "pro",
+   "label": "专业模式"
+  },
+  "bytes": 460661
+ },
+ "B_light_tile": {
+  "url": "https://www.aibana.art/api/v1/static/users/1/generated/2026-12-03/pro_1796264811557_g0q8.png",
+  "file": "/home/xiongweixp/projects/llama-manager/assets/icon-src/B_light_tile.png",
+  "mode": {
+   "code": "pro",
+   "label": "专业模式"
+  },
+  "bytes": 229813
+ },
+ "C_dark_lineart": {
+  "url": "https://www.aibana.art/api/v1/static/users/1/generated/2026-12-03/pro_1796264815306_0054.png",
+  "file": "/home/xiongweixp/projects/llama-manager/assets/icon-src/C_dark_lineart.png",
+  "mode": {
+   "code": "pro",
+   "label": "专业模式"
+  },
+  "bytes": 418685
+ }
+}

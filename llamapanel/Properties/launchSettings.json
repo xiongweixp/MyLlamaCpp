@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "llamapanel (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "llamapanel (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}

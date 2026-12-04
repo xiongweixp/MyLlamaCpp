@@ -1,0 +1,14 @@
+namespace LlamaManager.Domain;
+
+public sealed class AppSettings
+{
+    public int SchemaVersion { get; set; } = 1;
+    public string ServerExePath { get; set; } = "";
+    public string ModelsDirectory { get; set; } = "";
+    public int Port { get; set; } = 9931;
+    public int MaxLoadedModels { get; set; } = 2;
+    public int IdleUnloadSeconds { get; set; } = 0;
+    public int ContextSize { get; set; } = 0;
+    public int? GpuLayers { get; set; }
+    public bool MinimizeToTray { get; set; } = true;
+}

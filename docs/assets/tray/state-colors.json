@@ -1,0 +1,74 @@
+[
+ {
+  "key": "stopped",
+  "cn": "已停止",
+  "hex": "#73777F",
+  "white": 4.49,
+  "dark": 3.55,
+  "light": 4.05,
+  "badge": "",
+  "cond": "用户主动停止，或从未启动",
+  "tip": "LlamaManager · 服务已停止",
+  "role": "终态"
+ },
+ {
+  "key": "starting",
+  "cn": "启动中",
+  "hex": "#4576D1",
+  "white": 4.41,
+  "dark": 3.61,
+  "light": 3.97,
+  "badge": "",
+  "cond": "进程已拉起，等待 /health 就绪",
+  "tip": "LlamaManager · 启动中…（已 12 秒）",
+  "role": "过渡"
+ },
+ {
+  "key": "running",
+  "cn": "运行中",
+  "hex": "#1A849E",
+  "white": 4.34,
+  "dark": 3.67,
+  "light": 3.91,
+  "badge": "",
+  "cond": "/health 返回 200 且 /models 可读",
+  "tip": "LlamaManager · 运行中 9931 端口 · 2/4 已加载",
+  "role": "可用"
+ },
+ {
+  "key": "stopping",
+  "cn": "停止中",
+  "hex": "#73777F",
+  "white": 4.49,
+  "dark": 3.55,
+  "light": 4.05,
+  "badge": "arc",
+  "cond": "正在卸载模型并结束进程（1-3 秒）",
+  "tip": "LlamaManager · 停止中…",
+  "role": "过渡"
+ },
+ {
+  "key": "unresponsive",
+  "cn": "无响应",
+  "hex": "#A26C22",
+  "white": 4.46,
+  "dark": 3.57,
+  "light": 4.02,
+  "badge": "?",
+  "cond": "进程存活，但 /health 连续 3 次超时",
+  "tip": "LlamaManager · 服务无响应 · 建议强制重启",
+  "role": "需处理"
+ },
+ {
+  "key": "failed",
+  "cn": "故障",
+  "hex": "#C44843",
+  "white": 4.82,
+  "dark": 3.3,
+  "light": 4.35,
+  "badge": "!",
+  "cond": "进程已退出或启动失败，重试 3 次未恢复",
+  "tip": "LlamaManager · 故障 · 端口 9931 被占用",
+  "role": "需处理"
+ }
+]
