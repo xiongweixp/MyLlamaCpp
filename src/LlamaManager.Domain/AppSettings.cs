@@ -11,4 +11,5 @@ public sealed class AppSettings
     public int ContextSize { get; set; } = 0;
     public int? GpuLayers { get; set; }
     public bool MinimizeToTray { get; set; } = true;
+    public bool StartServerWithApp { get; set; }
 }

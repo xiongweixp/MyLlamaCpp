@@ -8,7 +8,7 @@
             <local:ModelStateColorConverter x:Key="ModelStateColorConverter" />
             <local:LoadingVisibilityConverter x:Key="LoadingVisibilityConverter" />
         </Grid.Resources>
-        <NavigationView x:Name="Navigation" PaneDisplayMode="Left" OpenPaneLength="180" IsSettingsVisible="False"
+        <NavigationView x:Name="Navigation" PaneDisplayMode="Left" PaneTitle="MyLlamaCpp" OpenPaneLength="180" IsSettingsVisible="False"
                         IsBackButtonVisible="Collapsed"
                         SelectionChanged="Navigation_SelectionChanged">
             <NavigationView.MenuItems>
@@ -97,12 +97,14 @@
                             CornerRadius="8" Padding="24">
                         <StackPanel Spacing="14">
                             <TextBlock Text="开机自启动与托盘" FontSize="18" FontWeight="SemiBold" />
-                            <TextBlock Text="控制登录时启动应用，以及关闭窗口时的行为。" Opacity="0.7" TextWrapping="Wrap" />
-                            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" RowSpacing="12">
+                            <TextBlock Text="控制应用和服务的启动，以及关闭窗口时的行为。" Opacity="0.7" TextWrapping="Wrap" />
+                            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto,Auto" RowSpacing="12">
                                 <TextBlock Text="开机自启动" VerticalAlignment="Center" />
                                 <ToggleSwitch x:Name="AutostartSwitch" Grid.Column="1" IsEnabled="False" Toggled="AutostartSwitch_Toggled" AutomationProperties.Name="开机自启动" />
                                 <TextBlock Grid.Row="1" Text="关闭窗口时最小化到托盘" VerticalAlignment="Center" TextWrapping="Wrap" />
                                 <ToggleSwitch x:Name="CloseToTraySwitch" Grid.Row="1" Grid.Column="1" IsEnabled="False" Toggled="CloseToTraySwitch_Toggled" AutomationProperties.Name="关闭窗口时最小化到托盘" />
+                                <TextBlock Grid.Row="2" Text="启动应用时自动启动服务" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                <ToggleSwitch x:Name="StartServerWithAppSwitch" Grid.Row="2" Grid.Column="1" IsEnabled="False" Toggled="StartServerWithAppSwitch_Toggled" AutomationProperties.Name="启动应用时自动启动服务" />
                             </Grid>
                             <InfoBar x:Name="StartupMessage" IsOpen="False" IsClosable="True" />
                         </StackPanel>
@@ -125,10 +127,14 @@
                             <ListView.ItemTemplate>
                                 <DataTemplate>
                                     <Grid ColumnDefinitions="2*,3*,70,80,48" ColumnSpacing="8" Padding="0,8">
-                                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
-                                            <TextBlock Text="{Binding Name}" ToolTipService.ToolTip="{Binding Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                            <Button Grid.Column="1" Click="CopyModelName_Click" Tag="{Binding}" ToolTipService.ToolTip="复制模型名称" AutomationProperties.Name="复制模型名称" Padding="6">
+                                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                                            <TextBlock Text="{Binding Name, Mode=OneWay}" ToolTipService.ToolTip="{Binding Name, Mode=OneWay}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Visibility="{Binding EditingNameActive, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}" />
+                                            <TextBox Text="{Binding EditingName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" KeyDown="RenameModel_KeyDown" Tag="{Binding}" AutomationProperties.Name="模型名称" Visibility="{Binding EditingNameActive, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}}" />
+                                            <Button Grid.Column="2" Click="CopyModelName_Click" Tag="{Binding}" ToolTipService.ToolTip="复制模型名称" AutomationProperties.Name="复制模型名称" Padding="6">
                                                 <FontIcon Glyph="&#xE8C8;" FontSize="14" />
+                                            </Button>
+                                            <Button Grid.Column="1" Click="EditModelName_Click" Tag="{Binding}" ToolTipService.ToolTip="{Binding EditNameLabel, Mode=OneWay}" AutomationProperties.Name="{Binding EditNameLabel, Mode=OneWay}" Padding="6">
+                                                <FontIcon Glyph="{Binding EditNameGlyph, Mode=OneWay}" FontSize="14" />
                                             </Button>
                                         </Grid>
                                         <TextBlock Grid.Column="1" Text="{Binding Path}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
@@ -168,7 +174,10 @@
                         <RichTextBlock x:Name="LogsText" IsTextSelectionEnabled="True" TextWrapping="WrapWholeWords" />
                     </ScrollViewer>
                 </Border>
-                <Button Grid.Row="3" Content="打开当前日志" HorizontalAlignment="Right" Click="OpenServerLog_Click" />
+                <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
+                    <Button Content="清空日志" Click="ClearLogs_Click" />
+                    <Button Content="打开当前日志" Style="{StaticResource AccentButtonStyle}" Click="OpenServerLog_Click" />
+                </StackPanel>
             </Grid>
             </Grid>
             <Grid x:Name="ModelDrawerOverlay" Visibility="Collapsed">
@@ -193,10 +202,15 @@
                                     <Button x:Name="LoadModelButton" Content="加载模型" Click="LoadModel_Click" IsEnabled="False" />
                                     <Button x:Name="UnloadModelButton" Content="卸载模型" Click="UnloadModel_Click" IsEnabled="False" />
                                 </StackPanel>
-                                <NumberBox x:Name="ModelContext" Header="上下文长度" Minimum="0" Maximum="1048576" SpinButtonPlacementMode="Inline" />
+                                <NumberBox x:Name="ModelContext" Header="上下文长度" SpinButtonPlacementMode="Inline" ValueChanged="ModelContextOrParallel_ValueChanged" />
                                 <TextBlock Text="0 继承全局上下文设置。" Opacity="0.7" TextWrapping="Wrap" />
-                                <NumberBox x:Name="ModelGpuLayers" Header="GPU 层数" Minimum="-1" Maximum="999" SpinButtonPlacementMode="Inline" />
+                                <NumberBox x:Name="ModelParallel" Header="并行槽位数" SpinButtonPlacementMode="Inline" ValueChanged="ModelContextOrParallel_ValueChanged" />
+                                <TextBlock x:Name="ModelParallelHint" Text="0 使用服务默认值。" Opacity="0.7" TextWrapping="Wrap" />
+                                <NumberBox x:Name="ModelGpuLayers" Header="GPU 层数" SpinButtonPlacementMode="Inline" />
                                 <TextBlock Text="-1 继承全局 GPU 设置；0 不卸载到 GPU。" Opacity="0.7" TextWrapping="Wrap" />
+                                <NumberBox x:Name="ModelBatch" Header="逻辑批次大小" SpinButtonPlacementMode="Inline" />
+                                <NumberBox x:Name="ModelMicroBatch" Header="物理批次大小" SpinButtonPlacementMode="Inline" />
+                                <TextBlock Text="0 使用服务默认值；显存不足时可尝试降低物理批次大小。" Opacity="0.7" TextWrapping="Wrap" />
                                 <ToggleSwitch x:Name="EnableDspark" Header="DSpark 推测解码" AutomationProperties.Name="启用 DSpark 推测解码" />
                                 <TextBlock x:Name="DsparkDetectionText" Opacity="0.7" TextWrapping="Wrap" />
                                 <Button x:Name="ReadModelPropertiesButton" Content="读取服务实际参数" Click="ReadModelProperties_Click" IsEnabled="False" />

@@ -16,6 +16,9 @@ public sealed class ServerController : IDisposable
     private readonly HttpClient client = new(new HttpClientHandler { UseProxy = false });
     private readonly string dataDirectory;
     private string? sessionPreset;
+    private string? sessionModelsDirectory;
+    private IReadOnlyDictionary<string, string> activeModelNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    public string GetActiveModelName(string path, string fallback) => activeModelNames.TryGetValue(path, out var name) ? name : fallback;
     private Process? process;
     private ProcessJob? job;
     private ServerLogWriter? logWriter;
@@ -125,6 +128,21 @@ public sealed class ServerController : IDisposable
             var preset = Path.Combine(directory, "presets.ini");
             if (!File.Exists(preset)) await File.WriteAllTextAsync(preset, "[*]\n", new UTF8Encoding(false), token);
             var profiles = await new ModelProfileService(directory).LoadAsync(token);
+            var scanned = await new ModelLibraryService().ScanAsync(settings.ModelsDirectory, token);
+            var profileByPath = profiles.ToDictionary(p => p.ModelPath, StringComparer.OrdinalIgnoreCase);
+            var routes = scanned.Select(m => profileByPath.TryGetValue(m.Path, out var profile) ? profile : new ModelProfile { ModelPath = m.Path, Name = m.NativeName }).ToArray();
+            if (routes.GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1))
+                throw new InvalidOperationException("模型名称重复，请在模型列表中修改冲突名称。");
+            bool renamed = scanned.Any(m => profileByPath.TryGetValue(m.Path, out var p) && !string.Equals(p.Name, m.NativeName, StringComparison.Ordinal));
+            var modelsDirectory = settings.ModelsDirectory;
+            if (renamed)
+            {
+                if (scanned.Any(m => !m.IsComplete)) throw new InvalidOperationException("模型分片不完整，请补齐分片后启动服务。");
+                profiles = routes;
+                sessionModelsDirectory = Path.Combine(directory, "session-models-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(sessionModelsDirectory);
+                modelsDirectory = sessionModelsDirectory;
+            }
             if (profiles.Count > 0)
             {
                 var existingPreset = (await File.ReadAllTextAsync(preset, token)).Trim().TrimStart('\uFEFF');
@@ -141,7 +159,7 @@ public sealed class ServerController : IDisposable
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
-            foreach (var argument in new[] { "--host", "0.0.0.0", "--port", settings.Port.ToString(), "--models-dir", settings.ModelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
+            foreach (var argument in new[] { "--host", "0.0.0.0", "--port", settings.Port.ToString(), "--models-dir", modelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
             if (gpu != null)
             {
                 info.ArgumentList.Add("--device");
@@ -203,6 +221,7 @@ public sealed class ServerController : IDisposable
                     catch (HttpRequestException) { }
                     await Task.Delay(500, timeout.Token);
                 }
+                activeModelNames = routes.ToDictionary(p => p.ModelPath, p => p.Name, StringComparer.OrdinalIgnoreCase);
                 if (settings.IdleUnloadSeconds > 0)
                 {
                     idleMonitorCancellation = new CancellationTokenSource();
@@ -221,6 +240,7 @@ public sealed class ServerController : IDisposable
                 throw;
             }
         }
+        catch { if (process == null) DeleteSessionPreset(); throw; }
         finally { gate.Release(); }
     }
 
@@ -315,9 +335,13 @@ public sealed class ServerController : IDisposable
     private void OnExited(object? sender, EventArgs e) { if (!stopping) UnexpectedExit?.Invoke(); }
     private void DeleteSessionPreset()
     {
-        if (sessionPreset == null) return;
-        try { File.Delete(sessionPreset); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        if (sessionPreset != null)
+            try { File.Delete(sessionPreset); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         sessionPreset = null;
+        if (sessionModelsDirectory != null)
+            try { Directory.Delete(sessionModelsDirectory); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        sessionModelsDirectory = null;
+        activeModelNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
     public void Dispose() { stopping = true; idleMonitorCancellation?.Cancel(); job?.Dispose(); _ = FinishLogAsync(); process?.Dispose(); DeleteSessionPreset(); }
 }

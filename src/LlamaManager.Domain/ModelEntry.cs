@@ -2,9 +2,34 @@ using System.ComponentModel;
 
 namespace LlamaManager.Domain;
 
-public sealed record ModelEntry(string Name, string Path, long SizeBytes, bool IsComplete, bool HasProjector,
+public sealed record ModelEntry(string NativeName, string Path, long SizeBytes, bool IsComplete, bool HasProjector,
     string? DsparkDraftModelPath = null, bool DsparkAmbiguous = false) : INotifyPropertyChanged
 {
+    private string? configuredName;
+    private bool editingName;
+    public string Name => configuredName ?? NativeName;
+    public string ActiveName { get; set; } = NativeName;
+    public string EditingName { get; set; } = NativeName;
+    public bool EditingNameActive
+    {
+        get => editingName;
+        set
+        {
+            if (editingName == value) return;
+            editingName = value;
+            foreach (var name in new[] { nameof(EditingNameActive), nameof(EditNameGlyph), nameof(EditNameLabel) })
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+        }
+    }
+    public string EditNameGlyph => editingName ? "\uE73E" : "\uE70F";
+    public string EditNameLabel => editingName ? "保存模型名称" : "修改模型名称";
+    public void SetName(string name)
+    {
+        configuredName = name;
+        EditingName = name;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Name)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(EditingName)));
+    }
     private string runtimeState = "服务未运行";
     private bool isUnloading;
     public int UnloadAttempt { get; set; }

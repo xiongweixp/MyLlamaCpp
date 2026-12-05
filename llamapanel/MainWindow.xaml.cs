@@ -31,6 +31,8 @@ public sealed partial class MainWindow : Window
     private bool closeToTray = true;
     private bool updatingAutostartSwitch;
     private bool updatingCloseToTraySwitch;
+    private bool updatingStartServerWithAppSwitch;
+    private bool exiting;
     private readonly AutostartService autostartService = new();
     private readonly System.Threading.SemaphoreSlim settingsEditGate = new(1, 1);
     public event Action<string, string>? ServiceStateChanged;
@@ -43,6 +45,7 @@ public sealed partial class MainWindow : Window
     private string serviceState = "stopped";
     private readonly DispatcherTimer serviceMonitorTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private bool modelActionPending;
+    private bool savingModelName;
     private readonly DispatcherTimer modelStateTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private ModelEntry? selectedModel;
     private readonly ModelProfileService profileService = new(GetServerDataDirectory());
@@ -67,6 +70,11 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        ConfigureParameterInput(ModelContext, ModelParameterRegistry.Context);
+        ConfigureParameterInput(ModelGpuLayers, ModelParameterRegistry.GpuLayers);
+        ConfigureParameterInput(ModelParallel, ModelParameterRegistry.Parallel);
+        ConfigureParameterInput(ModelBatch, ModelParameterRegistry.Batch);
+        ConfigureParameterInput(ModelMicroBatch, ModelParameterRegistry.MicroBatch);
         var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "app-icon.ico");
         if (File.Exists(iconPath)) AppWindow.SetIcon(iconPath);
         AppWindow.Resize(new Windows.Graphics.SizeInt32(880, 760));
@@ -123,6 +131,7 @@ public sealed partial class MainWindow : Window
 
     public async Task<bool> PrepareExitAsync()
     {
+        exiting = true;
         try
         {
             SetServiceState("stopping", "服务停止中");
@@ -132,6 +141,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception)
         {
+            exiting = false;
             SetServiceState("failed", "服务停止失败");
             ServerMessage.Severity = InfoBarSeverity.Error;
             ServerMessage.Title = "无法停止服务";
@@ -214,6 +224,13 @@ public sealed partial class MainWindow : Window
             followLogs = LogsScroll.ScrollableHeight - LogsScroll.VerticalOffset <= 8;
     }
 
+    private void ClearLogs_Click(object sender, RoutedEventArgs e)
+    {
+        pendingLogLines.Clear();
+        LogsText.Blocks.Clear();
+        followLogs = true;
+    }
+
     private void OpenServerLog_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -238,8 +255,11 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void StartServer_Click(object sender, RoutedEventArgs e)
+    private async void StartServer_Click(object sender, RoutedEventArgs e) => await StartServerAsync();
+
+    private async Task StartServerAsync()
     {
+        if (exiting || serviceState is "starting" or "running" or "stopping") return;
         StartServerButton.IsEnabled = false;
         StopServerButton.IsEnabled = false;
         SetServiceState("starting", "服务启动中");
@@ -247,7 +267,9 @@ public sealed partial class MainWindow : Window
         try
         {
             var settings = await settingsService.LoadAsync();
+            if (exiting) return;
             await serverController.StartAsync(settings);
+            if (exiting) return;
             activePort = settings.Port;
             activeModelLimit = settings.MaxLoadedModels;
             healthFailures = 0;
@@ -297,11 +319,39 @@ public sealed partial class MainWindow : Window
             settingsLoaded = true;
             SaveButton.IsEnabled = true;
             CloseToTraySwitch.IsEnabled = trayAvailable;
+            updatingStartServerWithAppSwitch = true;
+            StartServerWithAppSwitch.IsOn = settings.StartServerWithApp;
+            updatingStartServerWithAppSwitch = false;
+            StartServerWithAppSwitch.IsEnabled = true;
+            if (settings.StartServerWithApp && !exiting) await StartServerAsync();
         }
         catch (Exception)
         {
             ShowSettingsMessage(InfoBarSeverity.Error, "无法读取设置", "请检查本地应用数据目录的访问权限和配置版本。为保护现有配置，保存已禁用。 ");
         }
+    }
+
+    private async void StartServerWithAppSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (updatingStartServerWithAppSwitch || !StartServerWithAppSwitch.IsEnabled || !settingsLoaded) return;
+        bool requested = StartServerWithAppSwitch.IsOn;
+        StartServerWithAppSwitch.IsEnabled = false;
+        await settingsEditGate.WaitAsync();
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            settings.StartServerWithApp = requested;
+            await settingsService.SaveAsync(settings);
+            ShowStartupMessage(InfoBarSeverity.Success, requested ? "启动应用时自动启动服务已启用" : "启动应用时自动启动服务已关闭", "下次启动应用时生效。");
+        }
+        catch (Exception)
+        {
+            updatingStartServerWithAppSwitch = true;
+            StartServerWithAppSwitch.IsOn = !requested;
+            updatingStartServerWithAppSwitch = false;
+            ShowStartupMessage(InfoBarSeverity.Error, "无法保存自动启动服务设置", "请检查应用数据目录的权限和磁盘空间。");
+        }
+        finally { settingsEditGate.Release(); StartServerWithAppSwitch.IsEnabled = true; }
     }
 
     private async Task LoadAutostartAsync()
@@ -486,7 +536,16 @@ public sealed partial class MainWindow : Window
         await settingsEditGate.WaitAsync();
         try
         {
-            await settingsService.SaveAsync(new AppSettings { ServerExePath = server, ModelsDirectory = models, Port = (int)Port.Value, MaxLoadedModels = (int)MaxModels.Value, IdleUnloadSeconds = (int)IdleUnload.Value, ContextSize = (int)ContextSize.Value, GpuLayers = GpuLayers.Value < 0 ? null : (int)GpuLayers.Value, MinimizeToTray = closeToTray });
+            var settings = await settingsService.LoadAsync();
+            settings.ServerExePath = server;
+            settings.ModelsDirectory = models;
+            settings.Port = (int)Port.Value;
+            settings.MaxLoadedModels = (int)MaxModels.Value;
+            settings.IdleUnloadSeconds = (int)IdleUnload.Value;
+            settings.ContextSize = (int)ContextSize.Value;
+            settings.GpuLayers = GpuLayers.Value < 0 ? null : (int)GpuLayers.Value;
+            settings.MinimizeToTray = closeToTray;
+            await settingsService.SaveAsync(settings);
             ShowSettingsMessage(InfoBarSeverity.Success, "设置已保存", serverController.IsRunning ? "服务设置将在重新启动服务后生效。" : "");
         }
         catch (Exception)
@@ -562,6 +621,12 @@ public sealed partial class MainWindow : Window
                 return;
             }
             var models = await modelLibrary.ScanAsync(settings.ModelsDirectory);
+            var profiles = await profileService.LoadAsync();
+            foreach (var model in models)
+            {
+                var profile = System.Linq.Enumerable.FirstOrDefault(profiles, p => string.Equals(p.ModelPath, model.Path, StringComparison.OrdinalIgnoreCase));
+                if (profile != null) model.SetName(profile.Name);
+            }
             ModelsList.ItemsSource = models;
             ModelsMessage.Severity = InfoBarSeverity.Informational;
             ModelsMessage.Title = $"发现 {models.Count} 个模型";
@@ -590,7 +655,10 @@ public sealed partial class MainWindow : Window
             UpdateDrawerState(model);
             ModelConfigMessage.IsOpen = false;
             ModelContext.Value = 0;
+            ModelParallel.Value = 0;
             ModelGpuLayers.Value = -1;
+            ModelBatch.Value = 0;
+            ModelMicroBatch.Value = 0;
             EnableDspark.IsOn = false;
             EnableDspark.IsEnabled = false;
             DsparkDetectionText.Text = "正在读取配置…";
@@ -602,7 +670,11 @@ public sealed partial class MainWindow : Window
                 if (!ReferenceEquals(selectedModel, model)) return;
                 var profile = System.Linq.Enumerable.FirstOrDefault(profiles, p => string.Equals(p.ModelPath, model.Path, StringComparison.OrdinalIgnoreCase));
                 ModelContext.Value = profile?.ContextSize ?? 0;
+                ModelParallel.Value = profile?.ParallelSlots ?? 0;
+                UpdateParallelHint();
                 ModelGpuLayers.Value = profile?.GpuLayers ?? -1;
+                ModelBatch.Value = profile?.BatchSize ?? 0;
+                ModelMicroBatch.Value = profile?.MicroBatchSize ?? 0;
                 EnableDspark.IsOn = !string.IsNullOrWhiteSpace(profile?.DsparkDraftModelPath);
                 EnableDspark.IsEnabled = model.DsparkDraftModelPath != null || EnableDspark.IsOn;
                 DsparkDetectionText.Text = model.DsparkDraftModelPath != null
@@ -635,7 +707,8 @@ public sealed partial class MainWindow : Window
                 var states = await serverController.GetModelStatesAsync();
                 foreach (var model in models)
                 {
-                    model.RuntimeState = states.TryGetValue(model.Name, out var state) ? state switch
+                    model.ActiveName = serverController.GetActiveModelName(model.Path, model.NativeName);
+                    model.RuntimeState = states.TryGetValue(model.ActiveName, out var state) ? state switch
                     {
                         "loaded" => "已加载", "loading" => "加载中", "unloaded" => "未加载",
                         "sleeping" => "休眠中", "failed" or "error" => "加载失败", _ => "未知"
@@ -672,7 +745,7 @@ public sealed partial class MainWindow : Window
         ModelPropertiesText.Text = "正在读取服务报告的参数…";
         try
         {
-            var result = await serverController.GetModelPropertiesAsync(model.Name);
+            var result = await serverController.GetModelPropertiesAsync(model.ActiveName);
             var profiles = await profileService.LoadAsync();
             var profile = System.Linq.Enumerable.FirstOrDefault(profiles, p => string.Equals(p.ModelPath, model.Path, StringComparison.OrdinalIgnoreCase));
             var global = await settingsService.LoadAsync();
@@ -684,7 +757,10 @@ public sealed partial class MainWindow : Window
                 result.Context == null ? "服务未报告上下文，无法比较。" :
                 result.Slots != 1 ? "多槽或槽位未知，不能直接按总上下文比较。" :
                 result.Context == expected ? "与已保存的上下文设置一致。" : "与已保存的上下文设置不一致，请检查是否已应用。";
-            ModelPropertiesText.Text = $"{DateTime.Now:HH:mm:ss} 读取：服务报告 n_ctx {context}，槽位数 {slots}。{comparison} GPU 层数未由此接口报告，暂无法验证。";
+            string slotComparison = profile?.ParallelSlots is not int expectedSlots ? "未显式设置槽位数。" :
+                result.Slots == null ? "服务未报告槽位数，无法比较。" :
+                result.Slots == expectedSlots ? "槽位数与已保存设置一致。" : "槽位数与已保存设置不一致，请检查是否已重启服务。";
+            ModelPropertiesText.Text = $"{DateTime.Now:HH:mm:ss} 读取：服务报告 n_ctx {context}，槽位数 {slots}。{comparison} {slotComparison} GPU 层数未由此接口报告，暂无法验证。";
         }
         catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException or IOException or UnauthorizedAccessException)
         {
@@ -709,7 +785,7 @@ public sealed partial class MainWindow : Window
         if (selectedModel == model) UpdateDrawerState(model);
         try
         {
-            await serverController.SetModelLoadedAsync(model.Name, load);
+            await serverController.SetModelLoadedAsync(model.ActiveName, load);
             _ = MonitorServiceAsync();
             if (!load) _ = ClearStalledUnloadAsync(model, model.UnloadAttempt);
             if (selectedModel == model) ShowModelConfigMessage(InfoBarSeverity.Informational, load ? "已发送加载请求" : "已发送卸载请求", "实际状态以服务返回为准。");
@@ -758,10 +834,20 @@ public sealed partial class MainWindow : Window
     {
         var model = selectedModel;
         if (model == null) return;
-        if (double.IsNaN(ModelContext.Value) || ModelContext.Value < 0 || ModelContext.Value > 1048576 || ModelContext.Value != Math.Truncate(ModelContext.Value) ||
-            double.IsNaN(ModelGpuLayers.Value) || ModelGpuLayers.Value < -1 || ModelGpuLayers.Value > 999 || ModelGpuLayers.Value != Math.Truncate(ModelGpuLayers.Value))
+        ModelProfile profile;
+        try
         {
-            ShowModelConfigMessage(InfoBarSeverity.Error, "参数无效", "上下文长度和 GPU 层数必须是有效范围内的整数。");
+            profile = new ModelProfile { Name = model.Name, ModelPath = model.Path,
+                ContextSize = ModelParameterRegistry.Context.ParseInput(ModelContext.Value),
+                GpuLayers = ModelParameterRegistry.GpuLayers.ParseInput(ModelGpuLayers.Value),
+                ParallelSlots = ModelParameterRegistry.Parallel.ParseInput(ModelParallel.Value),
+                BatchSize = ModelParameterRegistry.Batch.ParseInput(ModelBatch.Value),
+                MicroBatchSize = ModelParameterRegistry.MicroBatch.ParseInput(ModelMicroBatch.Value) };
+            ModelParameterRegistry.Validate(profile);
+        }
+        catch (InvalidDataException ex)
+        {
+            ShowModelConfigMessage(InfoBarSeverity.Error, "参数无效", ex.Message);
             return;
         }
         if (ModelsList.ItemsSource is System.Collections.Generic.IEnumerable<ModelEntry> models &&
@@ -780,10 +866,8 @@ public sealed partial class MainWindow : Window
         SaveModelButton.IsEnabled = false;
         try
         {
-            await profileService.SaveAsync(new ModelProfile { Name = model.Name, ModelPath = model.Path,
-                ContextSize = ModelContext.Value == 0 ? null : (int)ModelContext.Value,
-                GpuLayers = ModelGpuLayers.Value == -1 ? null : (int)ModelGpuLayers.Value,
-                DsparkDraftModelPath = EnableDspark.IsOn ? draftPath : null });
+            profile.DsparkDraftModelPath = EnableDspark.IsOn ? draftPath : null;
+            await profileService.SaveAsync(profile);
             ShowModelConfigMessage(InfoBarSeverity.Success, "配置已保存", "将在下次启动服务时使用。");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
@@ -793,12 +877,101 @@ public sealed partial class MainWindow : Window
         finally { SaveModelButton.IsEnabled = true; }
     }
 
+    private void ModelContextOrParallel_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args) => UpdateParallelHint();
+
+    private static void ConfigureParameterInput(NumberBox input, IntegerModelParameter parameter)
+    {
+        input.Minimum = Math.Min(parameter.InheritValue, parameter.Minimum);
+        input.Maximum = parameter.Maximum;
+    }
+
+    private void UpdateParallelHint()
+    {
+        if (ModelParallelHint == null || ModelContext == null || ModelParallel == null) return;
+        var context = ModelContext.Value;
+        var slots = ModelParallel.Value;
+        ModelParallelHint.Text = slots > 0 && context > 0
+            ? $"估算每槽上下文约 {Math.Floor(context / slots):N0}；实际容量以服务为准。"
+            : "槽位数 0 使用服务默认值；设置上下文和槽位数后可估算每槽容量。";
+    }
+
     private void ShowModelConfigMessage(InfoBarSeverity severity, string title, string message)
     {
         ModelConfigMessage.Severity = severity;
         ModelConfigMessage.Title = title;
         ModelConfigMessage.Message = message;
         ModelConfigMessage.IsOpen = true;
+    }
+
+    private async void EditModelName_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: ModelEntry model } button) return;
+        if (model.EditingNameActive) { await SaveModelNameAsync(model); return; }
+        model.EditingName = model.Name;
+        model.EditingNameActive = true;
+        if (button.Parent is Grid grid && grid.Children[1] is TextBox editor)
+        {
+            editor.Text = model.Name;
+            editor.Focus(FocusState.Programmatic);
+            editor.SelectAll();
+        }
+    }
+
+    private async void RenameModel_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (sender is not TextBox { Tag: ModelEntry model } editor) return;
+        if (e.Key == Windows.System.VirtualKey.Escape)
+        {
+            model.EditingNameActive = false;
+            e.Handled = true;
+        }
+        else if (e.Key == Windows.System.VirtualKey.Enter)
+        {
+            model.EditingName = editor.Text;
+            e.Handled = true;
+            await SaveModelNameAsync(model);
+        }
+    }
+
+    private async Task SaveModelNameAsync(ModelEntry model)
+    {
+        if (savingModelName) return;
+        var name = model.EditingName.Trim();
+        if (name == model.Name) { model.EditingNameActive = false; return; }
+        savingModelName = true;
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            var scanned = await modelLibrary.ScanAsync(settings.ModelsDirectory);
+            var profiles = await profileService.LoadAsync();
+            foreach (var other in scanned)
+            {
+                if (string.Equals(other.Path, model.Path, StringComparison.OrdinalIgnoreCase)) continue;
+                var configured = System.Linq.Enumerable.FirstOrDefault(profiles, p => string.Equals(p.ModelPath, other.Path, StringComparison.OrdinalIgnoreCase));
+                if (string.Equals(configured?.Name ?? other.NativeName, name, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("模型名称与其他模型重复，请选择不同的名称。");
+            }
+            var profile = System.Linq.Enumerable.FirstOrDefault(profiles, p => string.Equals(p.ModelPath, model.Path, StringComparison.OrdinalIgnoreCase))
+                ?? new ModelProfile { ModelPath = model.Path };
+            string oldName = model.Name;
+            profile.Name = name;
+            await profileService.SaveAsync(profile);
+            model.SetName(name);
+            model.EditingNameActive = false;
+            pendingLogLines.Enqueue((DateTimeOffset.Now, $"模型名称已修改：{oldName} → {name}"));
+            ModelsMessage.Severity = InfoBarSeverity.Success;
+            ModelsMessage.Title = "模型名称已保存";
+            ModelsMessage.Message = $"调用名将从 {oldName} 改为 {name}；重启服务后生效，请同步更新客户端。";
+            ModelsMessage.IsOpen = true;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "无法保存模型名称";
+            ModelsMessage.Message = ex.Message;
+            ModelsMessage.IsOpen = true;
+        }
+        finally { savingModelName = false; }
     }
 
     private void CopyModelName_Click(object sender, RoutedEventArgs e)
