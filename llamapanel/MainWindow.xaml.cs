@@ -33,6 +33,7 @@ public sealed partial class MainWindow : Window
     private bool updatingCloseToTraySwitch;
     private bool updatingStartServerWithAppSwitch;
     private bool exiting;
+    private bool showingExitDialog;
     private readonly AutostartService autostartService = new();
     private readonly System.Threading.SemaphoreSlim settingsEditGate = new(1, 1);
     public event Action<string, string>? ServiceStateChanged;
@@ -310,6 +311,7 @@ public sealed partial class MainWindow : Window
             Port.Value = settings.Port;
             MaxModels.Value = settings.MaxLoadedModels;
             IdleUnload.Value = settings.IdleUnloadSeconds;
+            IdleSleep.Value = settings.IdleSleepSeconds;
             ContextSize.Value = settings.ContextSize;
             GpuLayers.Value = settings.GpuLayers ?? -1;
             closeToTray = settings.MinimizeToTray;
@@ -526,10 +528,16 @@ public sealed partial class MainWindow : Window
         if (double.IsNaN(Port.Value) || Port.Value < 1 || Port.Value > 65535 || Port.Value != Math.Truncate(Port.Value) ||
             double.IsNaN(MaxModels.Value) || MaxModels.Value < 1 || MaxModels.Value > 64 || MaxModels.Value != Math.Truncate(MaxModels.Value) ||
             double.IsNaN(IdleUnload.Value) || IdleUnload.Value < 0 || IdleUnload.Value > 86400 || IdleUnload.Value != Math.Truncate(IdleUnload.Value) ||
+            double.IsNaN(IdleSleep.Value) || IdleSleep.Value < 0 || IdleSleep.Value > 86400 || IdleSleep.Value != Math.Truncate(IdleSleep.Value) ||
             double.IsNaN(ContextSize.Value) || ContextSize.Value < 0 || ContextSize.Value > 1048576 || ContextSize.Value != Math.Truncate(ContextSize.Value) ||
             double.IsNaN(GpuLayers.Value) || GpuLayers.Value < -1 || GpuLayers.Value > 999 || GpuLayers.Value != Math.Truncate(GpuLayers.Value))
         {
             ShowSettingsMessage(InfoBarSeverity.Error, "数值无效", "请检查端口、模型数量、空闲时间、上下文和 GPU 层数的范围，所有值须为整数。");
+            return;
+        }
+        if (IdleSleep.Value > 0 && IdleUnload.Value > 0 && IdleUnload.Value < IdleSleep.Value)
+        {
+            ShowSettingsMessage(InfoBarSeverity.Error, "空闲时间无效", "启用睡眠和卸载时，卸载时间不能小于睡眠时间。");
             return;
         }
         SaveButton.IsEnabled = false;
@@ -542,6 +550,7 @@ public sealed partial class MainWindow : Window
             settings.Port = (int)Port.Value;
             settings.MaxLoadedModels = (int)MaxModels.Value;
             settings.IdleUnloadSeconds = (int)IdleUnload.Value;
+            settings.IdleSleepSeconds = (int)IdleSleep.Value;
             settings.ContextSize = (int)ContextSize.Value;
             settings.GpuLayers = GpuLayers.Value < 0 ? null : (int)GpuLayers.Value;
             settings.MinimizeToTray = closeToTray;
@@ -990,6 +999,30 @@ public sealed partial class MainWindow : Window
             ModelsMessage.Message = "请检查剪贴板是否可用，然后重试。";
             ModelsMessage.IsOpen = true;
         }
+    }
+
+    private async void Navigation_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
+    {
+        if (args.InvokedItemContainer is not NavigationViewItem { Tag: "exit" } || showingExitDialog) return;
+        showingExitDialog = true;
+        try
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Content.XamlRoot,
+                Title = "退出 MyLlamaCpp？",
+                Content = trayAvailable ? "退出程序会停止服务和已加载的模型；最小化到托盘会保持服务运行。" : "托盘不可用。退出程序会停止服务和已加载的模型。",
+                PrimaryButtonText = "退出程序",
+                SecondaryButtonText = "最小化到托盘",
+                IsSecondaryButtonEnabled = trayAvailable,
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close
+            };
+            var result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary) await ((App)Application.Current).ExitFromWindowAsync();
+            else if (result == ContentDialogResult.Secondary && trayAvailable) AppWindow.Hide();
+        }
+        finally { showingExitDialog = false; }
     }
 
     private void Navigation_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)

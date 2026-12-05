@@ -7,7 +7,8 @@ public sealed class AppSettings
     public string ModelsDirectory { get; set; } = "";
     public int Port { get; set; } = 9931;
     public int MaxLoadedModels { get; set; } = 2;
-    public int IdleUnloadSeconds { get; set; } = 0;
+    public int IdleSleepSeconds { get; set; } = 180;
+    public int IdleUnloadSeconds { get; set; } = 360;
     public int ContextSize { get; set; } = 0;
     public int? GpuLayers { get; set; }
     public bool MinimizeToTray { get; set; } = true;

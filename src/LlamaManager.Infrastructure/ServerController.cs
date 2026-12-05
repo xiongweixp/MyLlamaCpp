@@ -177,10 +177,14 @@ public sealed class ServerController : IDisposable
                 info.ArgumentList.Add("--gpu-layers");
                 info.ArgumentList.Add(layers.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
-            if (settings.IdleUnloadSeconds > 0)
+            if (settings.IdleSleepSeconds < 0 || settings.IdleSleepSeconds > 86400 || settings.IdleUnloadSeconds < 0 || settings.IdleUnloadSeconds > 86400 ||
+                (settings.IdleSleepSeconds > 0 && settings.IdleUnloadSeconds > 0 && settings.IdleUnloadSeconds < settings.IdleSleepSeconds))
+                throw new InvalidOperationException("空闲时间无效：卸载时间不能小于启用的睡眠时间。");
+            int sleepSeconds = settings.IdleSleepSeconds > 0 ? settings.IdleSleepSeconds : settings.IdleUnloadSeconds;
+            if (sleepSeconds > 0)
             {
                 info.ArgumentList.Add("--sleep-idle-seconds");
-                info.ArgumentList.Add(settings.IdleUnloadSeconds.ToString());
+                info.ArgumentList.Add(sleepSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
             var newJob = new ProcessJob();
             var newProcess = new Process { StartInfo = info, EnableRaisingEvents = true };
@@ -225,7 +229,7 @@ public sealed class ServerController : IDisposable
                 if (settings.IdleUnloadSeconds > 0)
                 {
                     idleMonitorCancellation = new CancellationTokenSource();
-                    idleMonitor = MonitorIdleModelsAsync(idleMonitorCancellation.Token);
+                    idleMonitor = MonitorIdleModelsAsync(TimeSpan.FromSeconds(settings.IdleUnloadSeconds - sleepSeconds), idleMonitorCancellation.Token);
                 }
             }
             catch
@@ -282,20 +286,25 @@ public sealed class ServerController : IDisposable
         finally { gate.Release(); }
     }
 
-    private async Task MonitorIdleModelsAsync(CancellationToken token)
+    private async Task MonitorIdleModelsAsync(TimeSpan sleepDuration, CancellationToken token)
     {
         var pending = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+        var sleepingSince = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
         while (!token.IsCancellationRequested && IsRunning)
         {
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), token);
                 var states = await GetModelStatesAsync(token);
+                foreach (var name in sleepingSince.Keys.ToArray())
+                    if (!states.TryGetValue(name, out var state) || state != "sleeping") sleepingSince.Remove(name);
                 foreach (var name in pending.Keys.ToArray())
                     if (!states.TryGetValue(name, out var state) || state != "sleeping") pending.Remove(name);
                 foreach (var (name, state) in states)
                 {
-                    if (state != "sleeping" || (pending.TryGetValue(name, out var lastAttempt) && DateTimeOffset.UtcNow - lastAttempt < TimeSpan.FromSeconds(30))) continue;
+                    if (state != "sleeping") continue;
+                    if (!sleepingSince.TryGetValue(name, out var since)) sleepingSince[name] = since = Stopwatch.GetTimestamp();
+                    if (Stopwatch.GetElapsedTime(since) < sleepDuration || (pending.TryGetValue(name, out var lastAttempt) && DateTimeOffset.UtcNow - lastAttempt < TimeSpan.FromSeconds(30))) continue;
                     await SetModelLoadedAsync(name, false, token);
                     pending[name] = DateTimeOffset.UtcNow;
                     LogLine?.Invoke($"模型空闲超时，已请求卸载：{name}");
@@ -304,6 +313,7 @@ public sealed class ServerController : IDisposable
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException)
             {
+                sleepingSince.Clear();
                 LogLine?.Invoke("自动卸载检查失败，将稍后重试：" + ex.Message);
             }
         }

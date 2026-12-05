@@ -28,6 +28,12 @@ try
     await File.WriteAllTextAsync(modelPath, "");
     var profile = new ModelProfile { Name = "test", ModelPath = modelPath, GpuLayers = 0, BatchSize = 256, MicroBatchSize = 64 };
     var service = new ModelProfileService(directory);
+    var settingsService = new SettingsService(directory);
+    var defaults = await settingsService.LoadAsync();
+    Check(defaults.IdleSleepSeconds == 180 && defaults.IdleUnloadSeconds == 360, "Idle defaults are incorrect.");
+    await File.WriteAllTextAsync(Path.Combine(directory, "settings.json"), "{\"SchemaVersion\":1,\"IdleUnloadSeconds\":30}");
+    var legacy = await settingsService.LoadAsync();
+    Check(legacy.IdleSleepSeconds == 30 && legacy.IdleUnloadSeconds == 30, "Legacy unload timeout was not preserved.");
     await service.SaveAsync(profile);
     var saved = (await service.LoadAsync()).Single();
     Check(saved.BatchSize == 256 && saved.MicroBatchSize == 64 && saved.GpuLayers == 0, "Profile values did not survive saving.");

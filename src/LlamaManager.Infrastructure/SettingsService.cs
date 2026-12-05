@@ -25,8 +25,12 @@ public sealed class SettingsService : ISettingsService
             try
             {
                 await using var stream = File.OpenRead(path);
-                var settings = await JsonSerializer.DeserializeAsync<AppSettings>(stream, Options, cancellationToken)
+                using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+                var settings = document.RootElement.Deserialize<AppSettings>(Options)
                     ?? throw new JsonException("Settings are empty.");
+                if (!document.RootElement.TryGetProperty(nameof(AppSettings.IdleSleepSeconds), out _) &&
+                    settings.IdleUnloadSeconds > 0 && settings.IdleUnloadSeconds < settings.IdleSleepSeconds)
+                    settings.IdleSleepSeconds = settings.IdleUnloadSeconds;
                 if (settings.SchemaVersion != 1)
                     throw new NotSupportedException($"Unsupported settings schema: {settings.SchemaVersion}");
                 return settings;
