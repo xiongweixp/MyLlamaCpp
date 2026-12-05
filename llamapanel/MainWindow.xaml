@@ -59,10 +59,10 @@
                         <TextBlock Grid.Row="3" Text="最多同时加载的模型数" VerticalAlignment="Center" />
                         <NumberBox x:Name="MaxModels" Grid.Row="3" Grid.Column="1" AutomationProperties.Name="最多同时加载的模型数" Minimum="1" Maximum="64" SpinButtonPlacementMode="Inline" />
                         <StackPanel Grid.Row="4" Spacing="4" VerticalAlignment="Center">
-                            <TextBlock Text="模型空闲休眠（秒）" />
-                            <TextBlock Text="0 表示不启用" Opacity="0.7" TextWrapping="Wrap" />
+                            <TextBlock Text="模型空闲卸载（秒）" />
+                            <TextBlock Text="0 表示不启用；修改后需重启服务" Opacity="0.7" TextWrapping="Wrap" />
                         </StackPanel>
-                        <NumberBox x:Name="IdleUnload" Grid.Row="4" Grid.Column="1" VerticalAlignment="Center" AutomationProperties.Name="模型空闲休眠时间" Minimum="0" Maximum="86400" SpinButtonPlacementMode="Inline" />
+                        <NumberBox x:Name="IdleUnload" Grid.Row="4" Grid.Column="1" VerticalAlignment="Center" AutomationProperties.Name="模型空闲卸载时间" Minimum="0" Maximum="86400" SpinButtonPlacementMode="Inline" />
                         <StackPanel Grid.Row="5" Spacing="4" VerticalAlignment="Center">
                             <TextBlock Text="默认上下文长度" />
                             <TextBlock Text="0 使用服务默认值" Opacity="0.7" TextWrapping="Wrap" />

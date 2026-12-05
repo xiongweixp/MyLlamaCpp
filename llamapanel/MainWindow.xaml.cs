@@ -487,7 +487,7 @@ public sealed partial class MainWindow : Window
         try
         {
             await settingsService.SaveAsync(new AppSettings { ServerExePath = server, ModelsDirectory = models, Port = (int)Port.Value, MaxLoadedModels = (int)MaxModels.Value, IdleUnloadSeconds = (int)IdleUnload.Value, ContextSize = (int)ContextSize.Value, GpuLayers = GpuLayers.Value < 0 ? null : (int)GpuLayers.Value, MinimizeToTray = closeToTray });
-            ShowSettingsMessage(InfoBarSeverity.Success, "设置已保存", "");
+            ShowSettingsMessage(InfoBarSeverity.Success, "设置已保存", serverController.IsRunning ? "服务设置将在重新启动服务后生效。" : "");
         }
         catch (Exception)
         {

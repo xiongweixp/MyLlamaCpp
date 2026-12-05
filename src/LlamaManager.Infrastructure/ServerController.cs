@@ -21,6 +21,8 @@ public sealed class ServerController : IDisposable
     private ServerLogWriter? logWriter;
     private Task? stdoutReader;
     private Task? stderrReader;
+    private CancellationTokenSource? idleMonitorCancellation;
+    private Task? idleMonitor;
     private int port;
     private bool stopping;
     private readonly ConcurrentQueue<string> recentOutput = new();
@@ -201,6 +203,11 @@ public sealed class ServerController : IDisposable
                     catch (HttpRequestException) { }
                     await Task.Delay(500, timeout.Token);
                 }
+                if (settings.IdleUnloadSeconds > 0)
+                {
+                    idleMonitorCancellation = new CancellationTokenSource();
+                    idleMonitor = MonitorIdleModelsAsync(idleMonitorCancellation.Token);
+                }
             }
             catch
             {
@@ -224,6 +231,11 @@ public sealed class ServerController : IDisposable
         {
             if (process == null) return;
             stopping = true;
+            idleMonitorCancellation?.Cancel();
+            if (idleMonitor != null) await idleMonitor;
+            idleMonitorCancellation?.Dispose();
+            idleMonitorCancellation = null;
+            idleMonitor = null;
             try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
@@ -248,6 +260,33 @@ public sealed class ServerController : IDisposable
             }
         }
         finally { gate.Release(); }
+    }
+
+    private async Task MonitorIdleModelsAsync(CancellationToken token)
+    {
+        var pending = new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase);
+        while (!token.IsCancellationRequested && IsRunning)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), token);
+                var states = await GetModelStatesAsync(token);
+                foreach (var name in pending.Keys.ToArray())
+                    if (!states.TryGetValue(name, out var state) || state != "sleeping") pending.Remove(name);
+                foreach (var (name, state) in states)
+                {
+                    if (state != "sleeping" || (pending.TryGetValue(name, out var lastAttempt) && DateTimeOffset.UtcNow - lastAttempt < TimeSpan.FromSeconds(30))) continue;
+                    await SetModelLoadedAsync(name, false, token);
+                    pending[name] = DateTimeOffset.UtcNow;
+                    LogLine?.Invoke($"模型空闲超时，已请求卸载：{name}");
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+            catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException)
+            {
+                LogLine?.Invoke("自动卸载检查失败，将稍后重试：" + ex.Message);
+            }
+        }
     }
 
 
@@ -280,5 +319,5 @@ public sealed class ServerController : IDisposable
         try { File.Delete(sessionPreset); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         sessionPreset = null;
     }
-    public void Dispose() { stopping = true; job?.Dispose(); _ = FinishLogAsync(); process?.Dispose(); DeleteSessionPreset(); }
+    public void Dispose() { stopping = true; idleMonitorCancellation?.Cancel(); job?.Dispose(); _ = FinishLogAsync(); process?.Dispose(); DeleteSessionPreset(); }
 }
