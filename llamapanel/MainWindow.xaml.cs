@@ -529,10 +529,10 @@ public sealed partial class MainWindow : Window
         if (!Path.IsPathFullyQualified(path) || !File.Exists(path) ||
             !string.Equals(Path.GetFileName(path), "llama-server.exe", StringComparison.OrdinalIgnoreCase))
         {
-            SyclMultiGpuHint.Text = "选择有效的服务程序后检测设备。";
+            SyclMultiGpuHint.Text = "选择服务程序后检测";
             return;
         }
-        SyclMultiGpuHint.Text = "正在检测 SYCL 显卡…";
+        SyclMultiGpuHint.Text = "正在检测显卡…";
         try
         {
             var devices = await ServerDeviceProbe.ListAsync(path);
@@ -542,16 +542,16 @@ public sealed partial class MainWindow : Window
             SyclMultiGpuPanel.Visibility = Visibility.Visible;
             if (sycl.Length < 2)
             {
-                SyclMultiGpuHint.Text = "未检测到多张 SYCL 显卡，默认使用单张显卡。";
+                SyclMultiGpuHint.Text = "需要多张 SYCL 显卡";
                 return;
             }
             SyclMultiGpuSwitch.IsOn = savedSyclMultiGpu && string.Equals(path, savedSyclServerPath, StringComparison.OrdinalIgnoreCase);
             SyclMultiGpuSwitch.IsEnabled = true;
-            SyclMultiGpuHint.Text = $"检测到 {string.Join("、", System.Linq.Enumerable.Select(sycl, d => d.Name))}。开启后重启服务生效；集显可能存在兼容或性能问题。";
+            SyclMultiGpuHint.Text = "保存后重启服务生效";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException)
         {
-            if (generation == syclProbeGeneration) SyclMultiGpuHint.Text = "显卡检测失败，默认使用单张显卡。";
+            if (generation == syclProbeGeneration) SyclMultiGpuHint.Text = "显卡检测失败";
         }
     }
 

@@ -67,7 +67,7 @@
                         <NumberBox x:Name="MaxModels" Grid.Row="3" Grid.Column="1" AutomationProperties.Name="最多同时加载的模型数" Minimum="1" Maximum="64" SpinButtonPlacementMode="Inline" />
                         <StackPanel Grid.Row="4" Spacing="4" VerticalAlignment="Center">
                             <TextBlock Text="模型空闲时间（秒）" />
-                            <TextBlock Text="0 表示不启用；修改后需重启服务" Opacity="0.7" TextWrapping="Wrap" />
+                            <TextBlock Text="0 关闭；修改后重启服务" FontSize="12" Opacity="0.7" TextTrimming="CharacterEllipsis" MaxLines="1" />
                         </StackPanel>
                         <Grid Grid.Row="4" Grid.Column="1" ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="8" VerticalAlignment="Center">
                             <TextBlock Text="睡眠" VerticalAlignment="Center" />
@@ -77,18 +77,21 @@
                         </Grid>
                         <StackPanel Grid.Row="5" Spacing="4" VerticalAlignment="Center">
                             <TextBlock Text="默认上下文长度" />
-                            <TextBlock Text="0 使用服务默认值" Opacity="0.7" TextWrapping="Wrap" />
+                            <TextBlock Text="0 使用服务默认值" FontSize="12" Opacity="0.7" TextTrimming="CharacterEllipsis" MaxLines="1" />
                         </StackPanel>
                         <NumberBox x:Name="ContextSize" Grid.Row="5" Grid.Column="1" VerticalAlignment="Center" AutomationProperties.Name="默认上下文长度" Minimum="0" Maximum="1048576" SpinButtonPlacementMode="Inline" />
                         <StackPanel Grid.Row="6" Spacing="4" VerticalAlignment="Center">
                             <TextBlock Text="默认 GPU 层数" />
-                            <TextBlock Text="-1 使用默认值；0 不卸载到 GPU" Opacity="0.7" TextWrapping="Wrap" />
+                            <TextBlock Text="-1 默认；0 不使用 GPU" FontSize="12" Opacity="0.7" TextTrimming="CharacterEllipsis" MaxLines="1" />
                         </StackPanel>
                         <NumberBox x:Name="GpuLayers" Grid.Row="6" Grid.Column="1" VerticalAlignment="Center" AutomationProperties.Name="默认 GPU 层数" Minimum="-1" Maximum="999" SpinButtonPlacementMode="Inline" />
-                        <StackPanel x:Name="SyclMultiGpuPanel" Grid.Row="7" Grid.ColumnSpan="2" Spacing="4" Visibility="Collapsed">
-                            <ToggleSwitch x:Name="SyclMultiGpuSwitch" Header="SYCL 多显卡协同" IsEnabled="False" AutomationProperties.Name="SYCL 多显卡协同" />
-                            <TextBlock x:Name="SyclMultiGpuHint" Text="选择服务程序后检测设备。" Opacity="0.7" TextWrapping="Wrap" />
-                        </StackPanel>
+                        <Grid x:Name="SyclMultiGpuPanel" Grid.Row="7" Grid.ColumnSpan="2" ColumnDefinitions="180,*" ColumnSpacing="20" Visibility="Collapsed">
+                            <StackPanel VerticalAlignment="Center" Spacing="4">
+                                <TextBlock Text="SYCL 多显卡协同" />
+                                <TextBlock x:Name="SyclMultiGpuHint" Text="检测显卡中" FontSize="12" Opacity="0.7" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="SyclMultiGpuSwitch" Grid.Column="1" HorizontalAlignment="Left" IsEnabled="False" AutomationProperties.Name="SYCL 多显卡协同" />
+                        </Grid>
                         <InfoBar x:Name="SettingsMessage" Grid.Row="8" Grid.ColumnSpan="2" IsOpen="False" IsClosable="True" />
                         <Button x:Name="SaveButton" Grid.Row="9" Grid.Column="1" HorizontalAlignment="Right"
                                 Style="{StaticResource AccentButtonStyle}" Content="保存设置" Click="SaveSettings_Click" />
@@ -219,16 +222,16 @@
                                     <Button x:Name="UnloadModelButton" Content="卸载模型" Click="UnloadModel_Click" IsEnabled="False" />
                                 </StackPanel>
                                 <NumberBox x:Name="ModelContext" Header="上下文长度" SpinButtonPlacementMode="Inline" ValueChanged="ModelContextOrParallel_ValueChanged" />
-                                <TextBlock Text="0 继承全局上下文设置。" Opacity="0.7" TextWrapping="Wrap" />
+                                <TextBlock Text="0 继承全局上下文设置。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                 <NumberBox x:Name="ModelParallel" Header="并行槽位数" SpinButtonPlacementMode="Inline" ValueChanged="ModelContextOrParallel_ValueChanged" />
-                                <TextBlock x:Name="ModelParallelHint" Text="0 使用服务默认值。" Opacity="0.7" TextWrapping="Wrap" />
+                                <TextBlock x:Name="ModelParallelHint" Text="0 使用服务默认值。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                 <NumberBox x:Name="ModelGpuLayers" Header="GPU 层数" SpinButtonPlacementMode="Inline" />
-                                <TextBlock Text="-1 继承全局 GPU 设置；0 不卸载到 GPU。" Opacity="0.7" TextWrapping="Wrap" />
+                                <TextBlock Text="-1 继承全局 GPU 设置；0 不卸载到 GPU。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                 <NumberBox x:Name="ModelBatch" Header="逻辑批次大小" SpinButtonPlacementMode="Inline" />
                                 <NumberBox x:Name="ModelMicroBatch" Header="物理批次大小" SpinButtonPlacementMode="Inline" />
-                                <TextBlock Text="0 使用服务默认值；显存不足时可尝试降低物理批次大小。" Opacity="0.7" TextWrapping="Wrap" />
+                                <TextBlock Text="0 使用服务默认值；显存不足时可尝试降低物理批次大小。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                 <ToggleSwitch x:Name="EnableDspark" Header="DSpark 推测解码" AutomationProperties.Name="启用 DSpark 推测解码" />
-                                <TextBlock x:Name="DsparkDetectionText" Opacity="0.7" TextWrapping="Wrap" />
+                                <TextBlock x:Name="DsparkDetectionText" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                 <Button x:Name="ReadModelPropertiesButton" Content="读取服务实际参数" Click="ReadModelProperties_Click" IsEnabled="False" />
                                 <TextBlock x:Name="ModelPropertiesText" Text="模型加载后可读取服务报告的参数。" Opacity="0.7" TextWrapping="Wrap" />
                                 <InfoBar x:Name="ModelConfigMessage" IsOpen="False" IsClosable="True" />
