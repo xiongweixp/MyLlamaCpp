@@ -30,6 +30,9 @@ public partial class App : Application
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
+        var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
+        bool startHidden = activation.Kind == ExtendedActivationKind.StartupTask ||
+            Array.Exists(Environment.GetCommandLineArgs(), arg => string.Equals(arg, "--autostart", StringComparison.OrdinalIgnoreCase));
         var instance = AppInstance.FindOrRegisterForKey("LlamaManager.Main");
         if (!instance.IsCurrent)
         {
@@ -62,7 +65,8 @@ public partial class App : Application
         window.ConfigureTray(trayReady);
         window.ServiceStateChanged += UpdateTray;
         if (trayMenu != null) BuildTrayMenu(trayMenu);
-        window.Activate();
+        if (startHidden && trayReady) window.AppWindow.Hide();
+        else window.Activate();
         if (!trayReady) window.ShowTrayUnavailable();
     }
 
