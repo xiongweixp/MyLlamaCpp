@@ -26,6 +26,9 @@ public sealed partial class MainWindow : Window
     private bool settingsLoaded;
     private bool scanningModels;
     private int versionProbeGeneration;
+    private int syclProbeGeneration;
+    private bool savedSyclMultiGpu;
+    private string savedSyclServerPath = "";
     private bool trayAvailable;
     private bool allowClose;
     private bool closeToTray = true;
@@ -290,7 +293,11 @@ public sealed partial class MainWindow : Window
     }
 
     private async void StopServer_Click(object sender, RoutedEventArgs e)
+        => await StopServerAsync();
+
+    private async Task StopServerAsync()
     {
+        if (exiting || serviceState is not ("running" or "unresponsive" or "failed") || !serverController.IsRunning) return;
         StartServerButton.IsEnabled = false;
         StopServerButton.IsEnabled = false;
         SetServiceState("stopping", "服务停止中");
@@ -299,13 +306,62 @@ public sealed partial class MainWindow : Window
         finally { StartServerButton.IsEnabled = true; }
     }
 
+    public string TrayServiceStatus => serviceState switch
+    {
+        "running" => "运行中",
+        "starting" => "启动中",
+        "stopping" => "停止中",
+        "unresponsive" => "无响应",
+        "failed" => "故障",
+        _ => "已停止"
+    };
+    public string TrayPort => serverController.IsRunning && activePort > 0 ? activePort.ToString() : "--";
+    public void ShowClipboardUnavailable()
+    {
+        ServerMessage.Severity = InfoBarSeverity.Error;
+        ServerMessage.Title = "复制失败";
+        ServerMessage.Message = "请检查剪贴板是否可用，然后重试。";
+        ServerMessage.IsOpen = true;
+    }
+    public bool CanStartFromTray => !exiting && (serviceState is "stopped" or "failed") && !serverController.IsRunning;
+    public bool CanStopFromTray => !exiting && (serviceState is "running" or "unresponsive" or "failed") && serverController.IsRunning;
+    public bool CanControlModelsFromTray => !exiting && serviceState == "running" && serverController.IsRunning && !modelActionPending;
+    public Task StartFromTrayAsync() => StartServerAsync();
+    public Task StopFromTrayAsync() => StopServerAsync();
+    public Task<System.Collections.Generic.IReadOnlyDictionary<string, string>> GetTrayModelsAsync() => serverController.GetModelStatesAsync();
+
+    public async Task ChangeTrayModelAsync(string name, bool load)
+    {
+        if (!CanControlModelsFromTray) return;
+        modelActionPending = true;
+        try
+        {
+            await serverController.SetModelLoadedAsync(name, load);
+            _ = MonitorServiceAsync();
+            await RefreshModelStatesAsync();
+        }
+        catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or OperationCanceledException or InvalidOperationException)
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "模型操作失败";
+            ModelsMessage.Message = ex.Message;
+            ModelsMessage.IsOpen = true;
+            AppWindow.Show();
+            Activate();
+        }
+        finally { modelActionPending = false; if (selectedModel != null) UpdateDrawerState(selectedModel); }
+    }
+
     private async void LoadSettings()
     {
         SaveButton.IsEnabled = false;
         try
         {
             var settings = await settingsService.LoadAsync();
+            savedSyclMultiGpu = settings.EnableSyclMultiGpu;
+            savedSyclServerPath = settings.SyclMultiGpuServerPath;
             ServerPath.Text = settings.ServerExePath;
+            _ = RefreshSyclDevicesAsync();
             _ = RefreshServerVersionAsync();
             ModelsPath.Text = settings.ModelsDirectory;
             Port.Value = settings.Port;
@@ -458,6 +514,47 @@ public sealed partial class MainWindow : Window
 
     private async void ServerPath_LostFocus(object sender, RoutedEventArgs e) => await RefreshServerVersionAsync();
 
+    private async void ServerPath_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (SyclMultiGpuSwitch != null) await RefreshSyclDevicesAsync();
+    }
+
+    private async Task RefreshSyclDevicesAsync()
+    {
+        int generation = ++syclProbeGeneration;
+        string path = ServerPath.Text.Trim();
+        SyclMultiGpuSwitch.IsEnabled = false;
+        SyclMultiGpuSwitch.IsOn = false;
+        SyclMultiGpuPanel.Visibility = Visibility.Collapsed;
+        if (!Path.IsPathFullyQualified(path) || !File.Exists(path) ||
+            !string.Equals(Path.GetFileName(path), "llama-server.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            SyclMultiGpuHint.Text = "选择有效的服务程序后检测设备。";
+            return;
+        }
+        SyclMultiGpuHint.Text = "正在检测 SYCL 显卡…";
+        try
+        {
+            var devices = await ServerDeviceProbe.ListAsync(path);
+            if (generation != syclProbeGeneration) return;
+            var sycl = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Where(devices, d => d.Name.StartsWith("SYCL", StringComparison.OrdinalIgnoreCase)));
+            if (sycl.Length == 0) return;
+            SyclMultiGpuPanel.Visibility = Visibility.Visible;
+            if (sycl.Length < 2)
+            {
+                SyclMultiGpuHint.Text = "未检测到多张 SYCL 显卡，默认使用单张显卡。";
+                return;
+            }
+            SyclMultiGpuSwitch.IsOn = savedSyclMultiGpu && string.Equals(path, savedSyclServerPath, StringComparison.OrdinalIgnoreCase);
+            SyclMultiGpuSwitch.IsEnabled = true;
+            SyclMultiGpuHint.Text = $"检测到 {string.Join("、", System.Linq.Enumerable.Select(sycl, d => d.Name))}。开启后重启服务生效；集显可能存在兼容或性能问题。";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException)
+        {
+            if (generation == syclProbeGeneration) SyclMultiGpuHint.Text = "显卡检测失败，默认使用单张显卡。";
+        }
+    }
+
     private async Task RefreshServerVersionAsync()
     {
         int generation = ++versionProbeGeneration;
@@ -553,8 +650,12 @@ public sealed partial class MainWindow : Window
             settings.IdleSleepSeconds = (int)IdleSleep.Value;
             settings.ContextSize = (int)ContextSize.Value;
             settings.GpuLayers = GpuLayers.Value < 0 ? null : (int)GpuLayers.Value;
+            settings.EnableSyclMultiGpu = SyclMultiGpuSwitch.IsEnabled && SyclMultiGpuSwitch.IsOn;
+            settings.SyclMultiGpuServerPath = settings.EnableSyclMultiGpu ? server : "";
             settings.MinimizeToTray = closeToTray;
             await settingsService.SaveAsync(settings);
+            savedSyclMultiGpu = settings.EnableSyclMultiGpu;
+            savedSyclServerPath = settings.SyclMultiGpuServerPath;
             ShowSettingsMessage(InfoBarSeverity.Success, "设置已保存", serverController.IsRunning ? "服务设置将在重新启动服务后生效。" : "");
         }
         catch (Exception)

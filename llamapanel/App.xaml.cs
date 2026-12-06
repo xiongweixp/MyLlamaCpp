@@ -1,10 +1,15 @@
 using System;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Windows.Input;
 using H.NotifyIcon;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Windows.AppLifecycle;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace llamapanel;
 
@@ -13,8 +18,13 @@ public partial class App : Application
     private MainWindow? window;
     private TaskbarIcon? tray;
     private System.Drawing.Icon? trayIcon;
+    private MenuFlyout? trayMenu;
     private bool quitting;
     private string trayState = "stopped";
+    private int trayMenuGeneration;
+    private readonly System.Collections.Generic.Dictionary<string, string> trayModels = new(StringComparer.OrdinalIgnoreCase);
+    private bool refreshingTrayModels;
+    private bool trayModelsAvailable;
 
     public App() => InitializeComponent();
 
@@ -33,6 +43,7 @@ public partial class App : Application
         try
         {
             var menu = new MenuFlyout();
+            trayMenu = menu;
             menu.Items.Add(new MenuFlyoutItem { Text = "显示窗口", Command = new RelayCommand(RestoreWindow) });
             menu.Items.Add(new MenuFlyoutItem { Text = "退出", Command = new RelayCommand(() => _ = QuitAsync()) });
             trayIcon = new System.Drawing.Icon(Path.Combine(AppContext.BaseDirectory, "Assets", "tray", "stopped.ico"));
@@ -50,8 +61,110 @@ public partial class App : Application
         window = new MainWindow();
         window.ConfigureTray(trayReady);
         window.ServiceStateChanged += UpdateTray;
+        if (trayMenu != null) BuildTrayMenu(trayMenu);
         window.Activate();
         if (!trayReady) window.ShowTrayUnavailable();
+    }
+
+    private void BuildTrayMenu(MenuFlyout menu)
+    {
+        if (window == null) return;
+        var currentWindow = window;
+        menu.Items.Clear();
+        menu.Items.Add(new MenuFlyoutItem { Text = "服务状态：" + currentWindow.TrayServiceStatus, IsEnabled = false });
+        menu.Items.Add(new MenuFlyoutItem { Text = "端口：" + currentWindow.TrayPort, IsEnabled = false });
+        string modelCount = trayModelsAvailable ? trayModels.Values.Count(s => s is "loaded" or "sleeping").ToString() : "--";
+        menu.Items.Add(new MenuFlyoutItem { Text = "已加载模型：" + modelCount, IsEnabled = false });
+        menu.Items.Add(new MenuFlyoutSeparator());
+        var start = new MenuFlyoutItem { Text = "启动服务", IsEnabled = currentWindow.CanStartFromTray,
+            Command = new RelayCommand(async () => { await currentWindow.StartFromTrayAsync(); if (currentWindow.CanStartFromTray) RestoreWindow(); }) };
+        menu.Items.Add(start);
+        var stop = new MenuFlyoutItem { Text = "停止服务", IsEnabled = currentWindow.CanStopFromTray,
+            Command = new RelayCommand(async () => await currentWindow.StopFromTrayAsync()) };
+        menu.Items.Add(stop);
+        var copyUrl = new MenuFlyoutSubItem { Text = "复制 Base URL", IsEnabled = currentWindow.TrayPort != "--" };
+        string port = currentWindow.TrayPort;
+        copyUrl.Items.Add(new MenuFlyoutItem { Text = "本机（127.0.0.1）",
+            Command = new RelayCommand(() => CopyBaseUrl($"http://127.0.0.1:{port}/v1")) });
+        string? lanAddress = GetLanAddress();
+        copyUrl.Items.Add(new MenuFlyoutItem { Text = lanAddress == null ? "局域网（无可用地址）" : $"局域网（{lanAddress}）",
+            IsEnabled = lanAddress != null,
+            Command = new RelayCommand(() => CopyBaseUrl($"http://{lanAddress}:{port}/v1")) });
+        var load = new MenuFlyoutSubItem { Text = "加载模型", IsEnabled = false };
+        var unload = new MenuFlyoutSubItem { Text = "卸载模型", IsEnabled = false };
+        menu.Items.Add(load);
+        menu.Items.Add(unload);
+        menu.Items.Add(copyUrl);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(new MenuFlyoutItem { Text = "显示窗口", Command = new RelayCommand(RestoreWindow) });
+        menu.Items.Add(new MenuFlyoutItem { Text = "退出", Command = new RelayCommand(() => _ = QuitAsync()) });
+
+        if (!currentWindow.CanControlModelsFromTray) return;
+        foreach (var (name, state) in trayModels)
+        {
+            bool canLoad = state is "unloaded" or "failed" or "error";
+            bool canUnload = state is "loaded" or "loading" or "sleeping";
+            if (!canLoad && !canUnload) continue;
+            var item = new MenuFlyoutItem { Text = name,
+                Command = new RelayCommand(async () => { await currentWindow.ChangeTrayModelAsync(name, canLoad); await RefreshTrayModelsAsync(); }) };
+            (canLoad ? load : unload).Items.Add(item);
+        }
+        load.IsEnabled = load.Items.Count > 0;
+        unload.IsEnabled = unload.Items.Count > 0;
+    }
+
+    private static string? GetLanAddress()
+    {
+        try
+        {
+            return NetworkInterface.GetAllNetworkInterfaces()
+                .Where(n => n.OperationalStatus == OperationalStatus.Up &&
+                    n.NetworkInterfaceType is NetworkInterfaceType.Ethernet or NetworkInterfaceType.Wireless80211)
+                .Select(n => n.GetIPProperties())
+                .OrderByDescending(p => p.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any)))
+                .SelectMany(p => p.UnicastAddresses)
+                .Select(a => a.Address)
+                .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a) && !a.ToString().StartsWith("169.254.", StringComparison.Ordinal))?.ToString();
+        }
+        catch (NetworkInformationException) { return null; }
+    }
+
+    private void CopyBaseUrl(string url)
+    {
+        try
+        {
+            var data = new DataPackage();
+            data.SetText(url);
+            Clipboard.SetContent(data);
+        }
+        catch (Exception)
+        {
+            RestoreWindow();
+            window?.ShowClipboardUnavailable();
+        }
+    }
+
+    private async System.Threading.Tasks.Task RefreshTrayModelsAsync()
+    {
+        if (refreshingTrayModels || window == null || !window.CanControlModelsFromTray) return;
+        refreshingTrayModels = true;
+        int generation = trayMenuGeneration;
+        try
+        {
+            var states = await window.GetTrayModelsAsync();
+            if (generation != trayMenuGeneration || !window.CanControlModelsFromTray) return;
+            trayModels.Clear();
+            foreach (var (name, state) in states) trayModels[name] = state;
+            trayModelsAvailable = true;
+            if (trayMenu != null) BuildTrayMenu(trayMenu);
+        }
+        catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException or System.Collections.Generic.KeyNotFoundException)
+        {
+            trayModels.Clear();
+            trayModelsAvailable = false;
+            if (trayMenu != null) BuildTrayMenu(trayMenu);
+        }
+        finally { refreshingTrayModels = false; }
     }
 
     private void RestoreWindow()
@@ -103,6 +216,9 @@ public partial class App : Application
     private void UpdateTray(string state, string text)
     {
         if (tray == null) return;
+        if (window?.CanControlModelsFromTray == true) _ = RefreshTrayModelsAsync();
+        else { trayMenuGeneration++; trayModels.Clear(); trayModelsAvailable = false; }
+        if (trayMenu != null) BuildTrayMenu(trayMenu);
         try
         {
             var iconName = state switch

@@ -110,11 +110,12 @@ public sealed class ServerController : IDisposable
                 process = null;
             }
             if (!File.Exists(settings.ServerExePath) || !Directory.Exists(settings.ModelsDirectory)) throw new InvalidOperationException("请先保存有效的服务程序和模型目录。");
-            ServerDeviceProbe.Device? gpu = null;
+            IReadOnlyList<ServerDeviceProbe.Device> gpus = Array.Empty<ServerDeviceProbe.Device>();
             try
             {
-                gpu = await ServerDeviceProbe.FindGpuAsync(settings.ServerExePath, token);
-                LogLine?.Invoke(gpu == null ? "未检测到受支持的 GPU，使用服务程序默认设备。" : $"自动选择 GPU：{gpu.Name} {gpu.Description}。");
+                bool multiGpu = settings.EnableSyclMultiGpu && string.Equals(settings.ServerExePath, settings.SyclMultiGpuServerPath, StringComparison.OrdinalIgnoreCase);
+                gpus = ServerDeviceProbe.SelectDevices(await ServerDeviceProbe.ListAsync(settings.ServerExePath, token), multiGpu);
+                LogLine?.Invoke(gpus.Count == 0 ? "未检测到受支持的 GPU，使用服务程序默认设备。" : $"自动选择 GPU：{string.Join("；", gpus.Select(g => $"{g.Name} {g.Description}"))}。" + (gpus.Count > 1 ? " 已启用多 GPU 分层。" : ""));
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { LogLine?.Invoke("GPU 检测超时，使用服务程序默认设备。"); }
             catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
@@ -160,11 +161,16 @@ public sealed class ServerController : IDisposable
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
             foreach (var argument in new[] { "--host", "0.0.0.0", "--port", settings.Port.ToString(), "--models-dir", modelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
-            if (gpu != null)
+            if (gpus.Count > 0)
             {
                 info.ArgumentList.Add("--device");
-                info.ArgumentList.Add(gpu.Name);
-                var openVinoDevice = ServerDeviceProbe.OpenVinoDevice(gpu);
+                info.ArgumentList.Add(string.Join(",", gpus.Select(g => g.Name)));
+                if (gpus.Count > 1)
+                {
+                    info.ArgumentList.Add("--split-mode");
+                    info.ArgumentList.Add("layer");
+                }
+                var openVinoDevice = ServerDeviceProbe.OpenVinoDevice(gpus[0]);
                 if (openVinoDevice != null) info.Environment["GGML_OPENVINO_DEVICE"] = openVinoDevice;
             }
             if (profiles.Count == 0 && settings.ContextSize > 0)

@@ -11,6 +11,8 @@ public sealed class AppSettings
     public int IdleUnloadSeconds { get; set; } = 360;
     public int ContextSize { get; set; } = 0;
     public int? GpuLayers { get; set; }
+    public bool EnableSyclMultiGpu { get; set; }
+    public string SyclMultiGpuServerPath { get; set; } = "";
     public bool MinimizeToTray { get; set; } = true;
     public bool StartServerWithApp { get; set; }
 }

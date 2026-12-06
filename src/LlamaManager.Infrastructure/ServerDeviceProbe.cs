@@ -60,11 +60,19 @@ public static class ServerDeviceProbe
         var devices = new List<Device>();
         foreach (var line in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
-            var match = Regex.Match(line, @"^\s*((?:CUDA|ROCm|HIP|OPENVINO)\d+):\s*(.*)$", RegexOptions.IgnoreCase);
+            var match = Regex.Match(line, @"^\s*((?:CUDA|ROCm|HIP|OPENVINO|SYCL)\d+):\s*(.*)$", RegexOptions.IgnoreCase);
             if (!match.Success) continue;
             devices.Add(new Device(match.Groups[1].Value, match.Groups[2].Value));
         }
         return devices;
+    }
+
+    public static IReadOnlyList<Device> SelectDevices(IReadOnlyList<Device> available, bool enableSyclMultiGpu = false)
+    {
+        var sycl = available.Where(d => Regex.IsMatch(d.Name, @"^SYCL\d+$", RegexOptions.IgnoreCase)).ToArray();
+        if (sycl.Length > 0) return enableSyclMultiGpu ? sycl : sycl.Take(1).ToArray();
+        var name = SelectGpu(available);
+        return available.Where(d => d.Name == name).Take(1).ToArray();
     }
 
     public static string? SelectGpu(IReadOnlyList<Device> available)

@@ -46,11 +46,11 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
-                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <TextBlock Grid.Row="0" Text="llama-server 可执行文件" VerticalAlignment="Center" />
                         <Grid Grid.Row="0" Grid.Column="1" ColumnSpacing="8" ColumnDefinitions="*,Auto">
-                            <TextBox x:Name="ServerPath" AutomationProperties.Name="llama-server 可执行文件" PlaceholderText="例如 D:\llamacpp\llama-server.exe" LostFocus="ServerPath_LostFocus" />
+                            <TextBox x:Name="ServerPath" AutomationProperties.Name="llama-server 可执行文件" PlaceholderText="例如 D:\llamacpp\llama-server.exe" LostFocus="ServerPath_LostFocus" TextChanged="ServerPath_TextChanged" />
                             <Button Grid.Column="1" Content="选择文件" Click="ChooseServer_Click" />
                         </Grid>
                         <TextBlock Grid.Row="1" Text="模型库目录" VerticalAlignment="Center" />
@@ -85,8 +85,12 @@
                             <TextBlock Text="-1 使用默认值；0 不卸载到 GPU" Opacity="0.7" TextWrapping="Wrap" />
                         </StackPanel>
                         <NumberBox x:Name="GpuLayers" Grid.Row="6" Grid.Column="1" VerticalAlignment="Center" AutomationProperties.Name="默认 GPU 层数" Minimum="-1" Maximum="999" SpinButtonPlacementMode="Inline" />
-                        <InfoBar x:Name="SettingsMessage" Grid.Row="7" Grid.ColumnSpan="2" IsOpen="False" IsClosable="True" />
-                        <Button x:Name="SaveButton" Grid.Row="8" Grid.Column="1" HorizontalAlignment="Right"
+                        <StackPanel x:Name="SyclMultiGpuPanel" Grid.Row="7" Grid.ColumnSpan="2" Spacing="4" Visibility="Collapsed">
+                            <ToggleSwitch x:Name="SyclMultiGpuSwitch" Header="SYCL 多显卡协同" IsEnabled="False" AutomationProperties.Name="SYCL 多显卡协同" />
+                            <TextBlock x:Name="SyclMultiGpuHint" Text="选择服务程序后检测设备。" Opacity="0.7" TextWrapping="Wrap" />
+                        </StackPanel>
+                        <InfoBar x:Name="SettingsMessage" Grid.Row="8" Grid.ColumnSpan="2" IsOpen="False" IsClosable="True" />
+                        <Button x:Name="SaveButton" Grid.Row="9" Grid.Column="1" HorizontalAlignment="Right"
                                 Style="{StaticResource AccentButtonStyle}" Content="保存设置" Click="SaveSettings_Click" />
                     </Grid>
                     </StackPanel>
