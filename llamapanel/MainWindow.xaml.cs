@@ -22,6 +22,8 @@ public sealed partial class MainWindow : Window
 {
     private readonly SettingsService settingsService = new();
     private readonly ModelLibraryService modelLibrary = new();
+    private readonly FastFlowLmModelLibrary npuModelLibrary = new();
+    private readonly FastFlowLmProxy npuProxy = new();
     private readonly ServerController serverController = new(GetServerDataDirectory());
     private bool settingsLoaded;
     private bool scanningModels;
@@ -93,6 +95,7 @@ public sealed partial class MainWindow : Window
             else _ = ((App)Application.Current).ExitFromWindowAsync();
         };
         Closed += (_, _) => serverController.Dispose();
+        npuProxy.LogLine += line => pendingLogLines.Enqueue((DateTimeOffset.Now, line));
         serverController.LogLine += line =>
         {
             pendingLogLines.Enqueue((DateTimeOffset.Now, line));
@@ -115,6 +118,7 @@ public sealed partial class MainWindow : Window
             ServerMessage.IsOpen = true;
         });
         LoadSettings();
+        _ = DetectNpusAsync();
         _ = LoadAutostartAsync();
     }
 
@@ -139,6 +143,7 @@ public sealed partial class MainWindow : Window
         try
         {
             SetServiceState("stopping", "服务停止中");
+            await npuProxy.StopAsync();
             await serverController.StopAsync();
             SetServiceState("stopped", "服务已停止");
             return true;
@@ -364,6 +369,12 @@ public sealed partial class MainWindow : Window
             _ = RefreshSyclDevicesAsync();
             _ = RefreshServerVersionAsync();
             ModelsPath.Text = settings.ModelsDirectory;
+            FastFlowLmPath.Text = settings.FastFlowLmExePath;
+            FastFlowLmModelsPath.Text = settings.FastFlowLmModelsDirectory;
+            FastFlowLmPort.Value = settings.FastFlowLmPort;
+            FastFlowLmContext.Value = settings.FastFlowLmContextSize;
+            FastFlowLmIdleShutdown.Value = settings.FastFlowLmIdleShutdownSeconds;
+            FastFlowLmPowerMode.SelectedIndex = settings.FastFlowLmPowerMode switch { "balanced" => 1, "powersaver" => 2, "turbo" => 3, _ => 0 };
             Port.Value = settings.Port;
             MaxModels.Value = settings.MaxLoadedModels;
             IdleUnload.Value = settings.IdleUnloadSeconds;
@@ -579,6 +590,203 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void SettingsTab_Checked(object sender, RoutedEventArgs e)
+    {
+        if (GpuSettingsContent == null || AmdNpuSettingsContent == null || IntelNpuSettingsContent == null) return;
+        GpuSettingsContent.Visibility = ReferenceEquals(sender, GpuTab) ? Visibility.Visible : Visibility.Collapsed;
+        AmdNpuSettingsContent.Visibility = ReferenceEquals(sender, AmdNpuTab) ? Visibility.Visible : Visibility.Collapsed;
+        IntelNpuSettingsContent.Visibility = ReferenceEquals(sender, IntelNpuTab) ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async Task DetectNpusAsync()
+    {
+        try
+        {
+            var devices = await Windows.Devices.Enumeration.DeviceInformation.FindAllAsync(
+                "System.Devices.Present:=System.StructuredQueryType.Boolean#True", null,
+                Windows.Devices.Enumeration.DeviceInformationKind.Device);
+            foreach (var device in devices)
+            {
+                string name = device.Name ?? "";
+                string id = device.Id ?? "";
+                bool npu = name.Contains("NPU", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("neural processing", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("IPU", StringComparison.OrdinalIgnoreCase);
+                if (!npu) continue;
+                if (name.Contains("AMD", StringComparison.OrdinalIgnoreCase) || id.Contains("VEN_1022", StringComparison.OrdinalIgnoreCase))
+                    AmdNpuTab.Visibility = Visibility.Visible;
+                if (name.Contains("Intel", StringComparison.OrdinalIgnoreCase) || id.Contains("VEN_8086", StringComparison.OrdinalIgnoreCase))
+                    IntelNpuTab.Visibility = Visibility.Visible;
+            }
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            ShowSettingsMessage(InfoBarSeverity.Warning, "NPU 检测失败", "无法枚举设备，请检查 Windows 设备驱动。");
+        }
+    }
+
+    private void ChooseFastFlowLm_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var path = ServerFilePicker.Pick(WindowNative.GetWindowHandle(this), "flm.exe", "选择 flm.exe");
+            if (path != null) FastFlowLmPath.Text = path;
+        }
+        catch (Exception ex)
+        {
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "无法选择文件";
+            NpuSettingsMessage.Message = ex.Message;
+            NpuSettingsMessage.IsOpen = true;
+        }
+    }
+
+    private async void ChooseNpuModels_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new FolderPicker();
+            picker.FileTypeFilter.Add("*");
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            var folder = await picker.PickSingleFolderAsync();
+            if (folder != null) FastFlowLmModelsPath.Text = folder.Path;
+        }
+        catch (Exception ex)
+        {
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "无法选择目录";
+            NpuSettingsMessage.Message = ex.Message;
+            NpuSettingsMessage.IsOpen = true;
+        }
+    }
+
+    private async void SaveNpuSettings_Click(object sender, RoutedEventArgs e)
+    {
+        string executable = FastFlowLmPath.Text.Trim();
+        string directory = FastFlowLmModelsPath.Text.Trim();
+        if (!settingsLoaded || !Path.IsPathFullyQualified(executable) || !File.Exists(executable) ||
+            !string.Equals(Path.GetFileName(executable), "flm.exe", StringComparison.OrdinalIgnoreCase) ||
+            !Path.IsPathFullyQualified(directory) || !Directory.Exists(directory))
+        {
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "路径无效";
+            NpuSettingsMessage.Message = "请选择存在的 flm.exe 和模型目录。";
+            NpuSettingsMessage.IsOpen = true;
+            return;
+        }
+        if (double.IsNaN(FastFlowLmPort.Value) || FastFlowLmPort.Value < 1 || FastFlowLmPort.Value > 65535 || FastFlowLmPort.Value != Math.Truncate(FastFlowLmPort.Value))
+        {
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "端口无效";
+            NpuSettingsMessage.Message = "请输入 1–65535 之间的整数。";
+            NpuSettingsMessage.IsOpen = true;
+            return;
+        }
+        if (double.IsNaN(FastFlowLmContext.Value) || FastFlowLmContext.Value < 0 || FastFlowLmContext.Value > 1048576 || FastFlowLmContext.Value != Math.Truncate(FastFlowLmContext.Value) ||
+            double.IsNaN(FastFlowLmIdleShutdown.Value) || FastFlowLmIdleShutdown.Value < 0 || FastFlowLmIdleShutdown.Value > 86400 || FastFlowLmIdleShutdown.Value != Math.Truncate(FastFlowLmIdleShutdown.Value) ||
+            FastFlowLmPowerMode.SelectedItem is not ComboBoxItem { Tag: string })
+        {
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "参数无效";
+            NpuSettingsMessage.Message = "请检查上下文长度、空闲关闭时间及电源模式。";
+            NpuSettingsMessage.IsOpen = true;
+            return;
+        }
+        await settingsEditGate.WaitAsync();
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            settings.FastFlowLmExePath = executable;
+            settings.FastFlowLmModelsDirectory = directory;
+            settings.FastFlowLmPort = (int)FastFlowLmPort.Value;
+            settings.FastFlowLmContextSize = (int)FastFlowLmContext.Value;
+            settings.FastFlowLmIdleShutdownSeconds = (int)FastFlowLmIdleShutdown.Value;
+            settings.FastFlowLmPowerMode = (string)((ComboBoxItem)FastFlowLmPowerMode.SelectedItem).Tag;
+            await settingsService.SaveAsync(settings);
+            NpuSettingsMessage.Severity = InfoBarSeverity.Success;
+            NpuSettingsMessage.Title = "NPU 设置已保存";
+            NpuSettingsMessage.Message = npuProxy.IsRunning ? "重启 NPU 服务后生效。" : "启动 NPU 服务后生效。";
+        }
+        catch (Exception)
+        {
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "保存失败";
+            NpuSettingsMessage.Message = "请检查应用数据目录的权限和磁盘空间。";
+        }
+        finally { settingsEditGate.Release(); NpuSettingsMessage.IsOpen = true; }
+    }
+
+    private async void StartNpu_Click(object sender, RoutedEventArgs e)
+    {
+        StartNpuButton.IsEnabled = false;
+        try
+        {
+            await npuProxy.StartAsync(await settingsService.LoadAsync());
+            StopNpuButton.IsEnabled = true;
+            NpuSettingsMessage.Severity = InfoBarSeverity.Success;
+            NpuSettingsMessage.Title = "NPU 服务已启动";
+            NpuSettingsMessage.Message = "代理仅监听本机；客户端使用已保存的代理端口。";
+        }
+        catch (Exception ex)
+        {
+            StartNpuButton.IsEnabled = true;
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "NPU 服务启动失败";
+            NpuSettingsMessage.Message = ex.Message;
+        }
+        NpuSettingsMessage.IsOpen = true;
+    }
+
+    private async void StopNpu_Click(object sender, RoutedEventArgs e)
+    {
+        StopNpuButton.IsEnabled = false;
+        try
+        {
+            await npuProxy.StopAsync();
+            StartNpuButton.IsEnabled = true;
+            NpuSettingsMessage.Severity = InfoBarSeverity.Informational;
+            NpuSettingsMessage.Title = "NPU 服务已停止";
+            NpuSettingsMessage.Message = "";
+        }
+        catch (Exception ex)
+        {
+            StopNpuButton.IsEnabled = true;
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "NPU 服务停止失败";
+            NpuSettingsMessage.Message = ex.Message;
+        }
+        NpuSettingsMessage.IsOpen = true;
+    }
+
+    private void TestNpuPort_Click(object sender, RoutedEventArgs e)
+    {
+        if (double.IsNaN(FastFlowLmPort.Value) || FastFlowLmPort.Value < 1 || FastFlowLmPort.Value > 65535 || FastFlowLmPort.Value != Math.Truncate(FastFlowLmPort.Value))
+        {
+            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+            NpuSettingsMessage.Title = "端口无效";
+            NpuSettingsMessage.Message = "请输入 1–65535 之间的整数。";
+        }
+        else
+        {
+            var listener = new TcpListener(IPAddress.Any, (int)FastFlowLmPort.Value) { ExclusiveAddressUse = true };
+            try
+            {
+                listener.Start();
+                NpuSettingsMessage.Severity = InfoBarSeverity.Success;
+                NpuSettingsMessage.Title = "端口当前可用";
+                NpuSettingsMessage.Message = "启动服务时仍需再次检查端口。";
+            }
+            catch (SocketException)
+            {
+                NpuSettingsMessage.Severity = InfoBarSeverity.Error;
+                NpuSettingsMessage.Title = "端口不可用";
+                NpuSettingsMessage.Message = "请关闭占用该端口的程序，或选择其他端口。";
+            }
+            finally { listener.Stop(); }
+        }
+        NpuSettingsMessage.IsOpen = true;
+    }
+
     private async void ChooseModels_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -697,6 +905,15 @@ public sealed partial class MainWindow : Window
 
     private async void RefreshModels_Click(object sender, RoutedEventArgs e) => await RefreshModelsAsync();
 
+    private async void ModelsTab_Checked(object sender, RoutedEventArgs e)
+    {
+        if (GpuModelsHeader == null || NpuModelsHeader == null || ModelsList == null || NpuModelsList == null || OpenModelConfigButton == null) return;
+        bool npu = ReferenceEquals(sender, NpuModelsTab);
+        GpuModelsHeader.Visibility = ModelsList.Visibility = OpenModelConfigButton.Visibility = npu ? Visibility.Collapsed : Visibility.Visible;
+        NpuModelsHeader.Visibility = NpuModelsList.Visibility = npu ? Visibility.Visible : Visibility.Collapsed;
+        if (ModelsPanel.Visibility == Visibility.Visible) await RefreshModelsAsync();
+    }
+
     private async void OpenModelConfig_Click(object sender, RoutedEventArgs e)
     {
         try
@@ -718,10 +935,32 @@ public sealed partial class MainWindow : Window
         if (scanningModels) return;
         scanningModels = true;
         RefreshModelsButton.IsEnabled = false;
+        GpuModelsTab.IsEnabled = false;
+        NpuModelsTab.IsEnabled = false;
         ModelsMessage.IsOpen = false;
         try
         {
             var settings = await settingsService.LoadAsync();
+            bool npuConfigured = !string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && !string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory);
+            NpuModelsTab.Visibility = npuConfigured ? Visibility.Visible : Visibility.Collapsed;
+            if (!npuConfigured && NpuModelsTab.IsChecked == true) GpuModelsTab.IsChecked = true;
+            if (NpuModelsTab.IsChecked == true)
+            {
+                if (!Directory.Exists(settings.FastFlowLmModelsDirectory))
+                    throw new DirectoryNotFoundException();
+                var npuModels = await npuModelLibrary.ScanAsync(settings.FastFlowLmModelsDirectory);
+                foreach (var npuModel in npuModels)
+                {
+                    var savedName = System.Linq.Enumerable.FirstOrDefault(settings.FastFlowLmModelNames ?? new(), pair => string.Equals(pair.Key, npuModel.Path, StringComparison.OrdinalIgnoreCase)).Value;
+                    if (!string.IsNullOrWhiteSpace(savedName)) npuModel.SetName(savedName);
+                }
+                NpuModelsList.ItemsSource = npuModels;
+                ModelsMessage.Severity = InfoBarSeverity.Informational;
+                ModelsMessage.Title = $"发现 {npuModels.Count} 个 NPU 模型";
+                ModelsMessage.Message = "NPU 模型操作和配置尚未接入。";
+                ModelsMessage.IsOpen = true;
+                return;
+            }
             if (string.IsNullOrWhiteSpace(settings.ModelsDirectory) || !Directory.Exists(settings.ModelsDirectory))
             {
                 ModelsMessage.Severity = InfoBarSeverity.Warning;
@@ -751,7 +990,7 @@ public sealed partial class MainWindow : Window
             ModelsMessage.Message = "请检查模型目录是否存在且可读取，然后重试。";
             ModelsMessage.IsOpen = true;
         }
-        finally { scanningModels = false; RefreshModelsButton.IsEnabled = true; }
+        finally { scanningModels = false; RefreshModelsButton.IsEnabled = true; GpuModelsTab.IsEnabled = true; NpuModelsTab.IsEnabled = true; }
     }
 
     private async void ConfigureModel_Click(object sender, RoutedEventArgs e)
@@ -1011,6 +1250,86 @@ public sealed partial class MainWindow : Window
         ModelConfigMessage.Title = title;
         ModelConfigMessage.Message = message;
         ModelConfigMessage.IsOpen = true;
+    }
+
+    private async void EditNpuModelName_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: FastFlowLmModel model } button) return;
+        if (model.EditingNameActive) { await SaveNpuModelNameAsync(model); return; }
+        model.EditingName = model.Name;
+        model.EditingNameActive = true;
+        if (button.Parent is Grid grid && grid.Children[1] is TextBox editor)
+        {
+            editor.Text = model.Name;
+            editor.Focus(FocusState.Programmatic);
+            editor.SelectAll();
+        }
+    }
+
+    private async void RenameNpuModel_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (sender is not TextBox { Tag: FastFlowLmModel model } editor) return;
+        if (e.Key == Windows.System.VirtualKey.Escape) { model.EditingNameActive = false; e.Handled = true; }
+        else if (e.Key == Windows.System.VirtualKey.Enter) { model.EditingName = editor.Text; e.Handled = true; await SaveNpuModelNameAsync(model); }
+    }
+
+    private async Task SaveNpuModelNameAsync(FastFlowLmModel model)
+    {
+        if (savingModelName) return;
+        string name = model.EditingName.Trim();
+        if (name == model.Name) { model.EditingNameActive = false; return; }
+        if (string.IsNullOrWhiteSpace(name) || System.Linq.Enumerable.Any(name, char.IsControl))
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "模型名称无效";
+            ModelsMessage.Message = "请输入非空名称，不能包含控制字符。";
+            ModelsMessage.IsOpen = true;
+            return;
+        }
+        savingModelName = true;
+        await settingsEditGate.WaitAsync();
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            var models = await npuModelLibrary.ScanAsync(settings.FastFlowLmModelsDirectory);
+            settings.FastFlowLmModelNames ??= new();
+            foreach (var other in models)
+            {
+                if (string.Equals(other.Path, model.Path, StringComparison.OrdinalIgnoreCase)) continue;
+                string? saved = System.Linq.Enumerable.FirstOrDefault(settings.FastFlowLmModelNames, pair => string.Equals(pair.Key, other.Path, StringComparison.OrdinalIgnoreCase)).Value;
+                if (string.Equals(saved ?? other.NativeName, name, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("模型名称与其他 NPU 模型重复。");
+            }
+            var oldKey = System.Linq.Enumerable.FirstOrDefault(settings.FastFlowLmModelNames.Keys, key => string.Equals(key, model.Path, StringComparison.OrdinalIgnoreCase));
+            if (oldKey != null) settings.FastFlowLmModelNames.Remove(oldKey);
+            settings.FastFlowLmModelNames[model.Path] = name;
+            await settingsService.SaveAsync(settings);
+            npuProxy.UpdateModelNames(settings.FastFlowLmModelNames);
+            model.SetName(name);
+            model.EditingNameActive = false;
+            ModelsMessage.Severity = InfoBarSeverity.Success;
+            ModelsMessage.Title = "显示名称已保存";
+            ModelsMessage.Message = "客户端可通过 NPU 代理使用该名称调用模型。";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException)
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "无法保存模型名称";
+            ModelsMessage.Message = ex.Message;
+        }
+        finally { settingsEditGate.Release(); savingModelName = false; ModelsMessage.IsOpen = true; }
+    }
+
+    private void CopyNpuModelName_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: FastFlowLmModel model }) return;
+        try { var data = new DataPackage(); data.SetText(model.Name); Clipboard.SetContent(data); }
+        catch (Exception)
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "复制失败";
+            ModelsMessage.Message = "请检查剪贴板是否可用，然后重试。";
+            ModelsMessage.IsOpen = true;
+        }
     }
 
     private async void EditModelName_Click(object sender, RoutedEventArgs e)

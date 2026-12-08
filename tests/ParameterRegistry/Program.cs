@@ -1,6 +1,29 @@
 using LlamaManager.Domain;
 using LlamaManager.Infrastructure;
 
+if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_FLM") == "1")
+{
+    await using var proxy = new FastFlowLmProxy();
+    var events = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    proxy.LogLine += events.Enqueue;
+    await proxy.StartAsync(new AppSettings { FastFlowLmExePath = @"D:\fastflowLM\flm.exe", FastFlowLmModelsDirectory = @"D:\Documents\flm_models", FastFlowLmPort = 52627, FastFlowLmIdleShutdownSeconds = 3, FastFlowLmModelNames = new() { [@"D:\Documents\flm_models\Gemma4-E2B-IT-NPU2"] = "local-gemma" } });
+    using var client = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+    string modelList = await client.GetStringAsync("http://127.0.0.1:52627/v1/models");
+    if (!modelList.Contains("local-gemma") || modelList.Contains("gemma4-it:e2b")) throw new Exception("Proxy model list does not expose the local alias: " + modelList);
+    using var content = new StringContent("{\"model\":\"local-gemma\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello.\"}],\"max_tokens\":16}", System.Text.Encoding.UTF8, "application/json");
+    using var reply = await client.PostAsync("http://127.0.0.1:52627/v1/chat/completions", content);
+    string body = await reply.Content.ReadAsStringAsync();
+    if (!reply.IsSuccessStatusCode || !body.Contains("choices")) throw new Exception($"FLM inference failed: {reply.StatusCode} {body}\n{string.Join("\n", events)}");
+    await Task.Delay(8000);
+    if (!events.Any(e => e.Contains("空闲超时"))) throw new Exception("FLM did not restart after idle timeout: " + string.Join("\n", events));
+    using var secondContent = new StringContent("{\"model\":\"local-gemma\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello.\"}],\"max_tokens\":16,\"stream\":true}", System.Text.Encoding.UTF8, "application/json");
+    using var secondReply = await client.PostAsync("http://127.0.0.1:52627/v1/chat/completions", secondContent);
+    string stream = await secondReply.Content.ReadAsStringAsync();
+    if (!secondReply.IsSuccessStatusCode || !stream.Contains("[DONE]")) throw new Exception("FLM streaming after restart failed: " + stream);
+    await proxy.StopAsync();
+    Console.WriteLine("FLM proxy inference and idle restart passed.");
+}
+
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
@@ -31,12 +54,33 @@ var directory = Path.Combine(Path.GetTempPath(), "llama-parameters-" + Guid.NewG
 Directory.CreateDirectory(directory);
 try
 {
+    var npuFolder = Path.Combine(directory, "models", "npu-model", "snapshots", "master");
+    Directory.CreateDirectory(npuFolder);
+    await File.WriteAllTextAsync(Path.Combine(npuFolder, "model.q4nx"), "weights");
+    await File.WriteAllTextAsync(Path.Combine(npuFolder, "audio_weight.q4nx"), "audio");
+    await File.WriteAllTextAsync(Path.Combine(npuFolder, "vision_weight.q4nx"), "vision");
+    await File.WriteAllTextAsync(Path.Combine(npuFolder, "config.json"), "{}");
+    var npuLibrary = new FastFlowLmModelLibrary();
+    var incompleteNpu = (await npuLibrary.ScanAsync(Path.Combine(directory, "models"))).Single();
+    Check(incompleteNpu.Name == "npu-model" && incompleteNpu.HasConfig && !incompleteNpu.HasTokenizer, "NPU scan must identify missing tokenizer files.");
+    await File.WriteAllTextAsync(Path.Combine(npuFolder, "tokenizer.json"), "{}");
+    var completeNpu = (await npuLibrary.ScanAsync(Path.Combine(directory, "models"))).Single();
+    Check(completeNpu.HasTokenizer && completeNpu.SizeBytes == 18 && completeNpu.Path == Path.Combine(directory, "models", "npu-model"), "NPU scan must group snapshot weights under the model directory.");
+    await File.WriteAllTextAsync(Path.Combine(directory, "model_list.json"), "{\"models\":{\"family\":{\"normal\":{\"name\":\"npu-model\"},\"quick\":{\"name\":\"npu-model\",\"label\":[\"single-turn\"]}}}}");
+    var mappings = await FastFlowLmModelMappings.LoadAsync(new AppSettings { FastFlowLmExePath = Path.Combine(directory, "flm.exe"), FastFlowLmModelsDirectory = Path.Combine(directory, "models"), FastFlowLmModelNames = new() { [completeNpu.Path] = "alias" } });
+    Check(mappings.Single().Name == "alias" && mappings.Single().Tag == "family:normal", "NPU mappings must prefer the normal model and expose its alias.");
     var modelPath = Path.Combine(directory, "test.gguf");
     await File.WriteAllTextAsync(modelPath, "");
     var profile = new ModelProfile { Name = "test", ModelPath = modelPath, GpuLayers = 0, BatchSize = 256, MicroBatchSize = 64 };
     var service = new ModelProfileService(directory);
     var settingsService = new SettingsService(directory);
     var defaults = await settingsService.LoadAsync();
+    Check(defaults.FastFlowLmPort == 52625, "FastFlowLM must use its default port for existing settings.");
+    Check(defaults.FastFlowLmContextSize == 0 && defaults.FastFlowLmPowerMode == "performance", "FastFlowLM defaults must match its CLI defaults.");
+    Check(defaults.FastFlowLmIdleShutdownSeconds == 360, "FastFlowLM idle shutdown default must be 360 seconds.");
+    defaults.FastFlowLmModelNames[completeNpu.Path] = "My NPU Model";
+    await settingsService.SaveAsync(defaults);
+    Check((await settingsService.LoadAsync()).FastFlowLmModelNames[completeNpu.Path] == "My NPU Model", "NPU model display names must persist.");
     Check(defaults.IdleSleepSeconds == 180 && defaults.IdleUnloadSeconds == 360, "Idle defaults are incorrect.");
     await File.WriteAllTextAsync(Path.Combine(directory, "settings.json"), "{\"SchemaVersion\":1,\"IdleUnloadSeconds\":30}");
     var legacy = await settingsService.LoadAsync();

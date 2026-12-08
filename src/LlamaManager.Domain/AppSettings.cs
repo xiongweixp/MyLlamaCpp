@@ -5,6 +5,13 @@ public sealed class AppSettings
     public int SchemaVersion { get; set; } = 1;
     public string ServerExePath { get; set; } = "";
     public string ModelsDirectory { get; set; } = "";
+    public string FastFlowLmExePath { get; set; } = "";
+    public string FastFlowLmModelsDirectory { get; set; } = "";
+    public int FastFlowLmPort { get; set; } = 52625;
+    public int FastFlowLmContextSize { get; set; }
+    public string FastFlowLmPowerMode { get; set; } = "performance";
+    public int FastFlowLmIdleShutdownSeconds { get; set; } = 360;
+    public Dictionary<string, string> FastFlowLmModelNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public int Port { get; set; } = 9931;
     public int MaxLoadedModels { get; set; } = 2;
     public int IdleSleepSeconds { get; set; } = 180;

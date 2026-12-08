@@ -5,11 +5,13 @@ namespace LlamaManager.Interop;
 
 public static class ServerFilePicker
 {
-    public static string? Pick(nint owner)
+    public static string? Pick(nint owner) => Pick(owner, "llama-server.exe", "选择 llama-server.exe");
+
+    public static string? Pick(nint owner, string fileName, string dialogTitle)
     {
-        var filter = Marshal.StringToHGlobalUni("llama-server.exe\0llama-server.exe\0\0");
+        var filter = Marshal.StringToHGlobalUni($"{fileName}\0{fileName}\0\0");
         var buffer = Marshal.AllocHGlobal(32768 * sizeof(char));
-        var title = Marshal.StringToHGlobalUni("选择 llama-server.exe");
+        var title = Marshal.StringToHGlobalUni(dialogTitle);
         try
         {
         Marshal.WriteInt16(buffer, 0);
