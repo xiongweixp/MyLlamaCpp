@@ -66,7 +66,7 @@
                     <StackPanel Orientation="Horizontal" Margin="-24,0,0,0">
                         <RadioButton x:Name="GpuTab" Content="GPU" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" IsChecked="True" Checked="SettingsTab_Checked" />
                         <RadioButton x:Name="AmdNpuTab" Content="NPU (AMD)" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="SettingsTab_Checked" />
-                        <RadioButton x:Name="IntelNpuTab" Content="英特尔 NPU" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="SettingsTab_Checked" />
+                        <RadioButton x:Name="IntelNpuTab" Content="NPU (Intel)" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="SettingsTab_Checked" />
                     </StackPanel>
                     <StackPanel x:Name="GpuSettingsContent" Spacing="18" Margin="0,16,0,0">
                     <StackPanel Spacing="4">
@@ -77,7 +77,7 @@
                     <Grid RowSpacing="14" ColumnSpacing="20">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="180" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                         <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
@@ -125,8 +125,15 @@
                             </StackPanel>
                             <ToggleSwitch x:Name="SyclMultiGpuSwitch" Grid.Column="1" HorizontalAlignment="Left" IsEnabled="False" AutomationProperties.Name="SYCL 多显卡协同" />
                         </Grid>
-                        <InfoBar x:Name="SettingsMessage" Grid.Row="8" Grid.ColumnSpan="2" IsOpen="False" IsClosable="True" />
-                        <Button x:Name="SaveButton" Grid.Row="9" Grid.Column="1" HorizontalAlignment="Right"
+                        <Grid x:Name="CudaMultiGpuPanel" Grid.Row="8" Grid.ColumnSpan="2" ColumnDefinitions="180,*" ColumnSpacing="20" Visibility="Collapsed">
+                            <StackPanel VerticalAlignment="Center" Spacing="4">
+                                <TextBlock Text="CUDA 多显卡协同" />
+                                <TextBlock x:Name="CudaMultiGpuHint" FontSize="12" Opacity="0.7" TextTrimming="CharacterEllipsis" MaxLines="1" />
+                            </StackPanel>
+                            <ToggleSwitch x:Name="CudaMultiGpuSwitch" Grid.Column="1" HorizontalAlignment="Left" IsEnabled="False" AutomationProperties.Name="CUDA 多显卡协同" />
+                        </Grid>
+                        <InfoBar x:Name="SettingsMessage" Grid.Row="9" Grid.ColumnSpan="2" IsOpen="False" IsClosable="True" />
+                        <Button x:Name="SaveButton" Grid.Row="10" Grid.Column="1" HorizontalAlignment="Right"
                                 Style="{StaticResource AccentButtonStyle}" Content="保存设置" Click="SaveSettings_Click" />
                     </Grid>
                     </StackPanel>

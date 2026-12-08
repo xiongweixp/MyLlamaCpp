@@ -67,10 +67,12 @@ public static class ServerDeviceProbe
         return devices;
     }
 
-    public static IReadOnlyList<Device> SelectDevices(IReadOnlyList<Device> available, bool enableSyclMultiGpu = false)
+    public static IReadOnlyList<Device> SelectDevices(IReadOnlyList<Device> available, bool enableSyclMultiGpu = false, bool enableCudaMultiGpu = false)
     {
         var sycl = available.Where(d => Regex.IsMatch(d.Name, @"^SYCL\d+$", RegexOptions.IgnoreCase)).ToArray();
         if (sycl.Length > 0) return enableSyclMultiGpu ? sycl : sycl.Take(1).ToArray();
+        var cuda = available.Where(d => Regex.IsMatch(d.Name, @"^CUDA\d+$", RegexOptions.IgnoreCase)).ToArray();
+        if (enableCudaMultiGpu && cuda.Length > 1) return cuda;
         var name = SelectGpu(available);
         return available.Where(d => d.Name == name).Take(1).ToArray();
     }

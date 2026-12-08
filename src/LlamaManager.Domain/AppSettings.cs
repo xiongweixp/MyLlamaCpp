@@ -20,6 +20,8 @@ public sealed class AppSettings
     public int? GpuLayers { get; set; }
     public bool EnableSyclMultiGpu { get; set; }
     public string SyclMultiGpuServerPath { get; set; } = "";
+    public bool EnableCudaMultiGpu { get; set; }
+    public string CudaMultiGpuServerPath { get; set; } = "";
     public bool MinimizeToTray { get; set; } = true;
     public bool StartServerWithApp { get; set; }
 }

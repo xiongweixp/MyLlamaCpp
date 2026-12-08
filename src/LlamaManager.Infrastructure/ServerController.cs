@@ -114,7 +114,8 @@ public sealed class ServerController : IDisposable
             try
             {
                 bool multiGpu = settings.EnableSyclMultiGpu && string.Equals(settings.ServerExePath, settings.SyclMultiGpuServerPath, StringComparison.OrdinalIgnoreCase);
-                gpus = ServerDeviceProbe.SelectDevices(await ServerDeviceProbe.ListAsync(settings.ServerExePath, token), multiGpu);
+                bool cudaMultiGpu = settings.EnableCudaMultiGpu && string.Equals(settings.ServerExePath, settings.CudaMultiGpuServerPath, StringComparison.OrdinalIgnoreCase);
+                gpus = ServerDeviceProbe.SelectDevices(await ServerDeviceProbe.ListAsync(settings.ServerExePath, token), multiGpu, cudaMultiGpu);
                 LogLine?.Invoke(gpus.Count == 0 ? "未检测到受支持的 GPU，使用服务程序默认设备。" : $"自动选择 GPU：{string.Join("；", gpus.Select(g => $"{g.Name} {g.Description}"))}。" + (gpus.Count > 1 ? " 已启用多 GPU 分层。" : ""));
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { LogLine?.Invoke("GPU 检测超时，使用服务程序默认设备。"); }

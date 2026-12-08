@@ -49,6 +49,8 @@ Check(ServerDeviceProbe.SelectDevices(syclDevices).Single().Name == "SYCL0", "Mu
 Check(ServerDeviceProbe.SelectDevices(syclDevices.Take(1).ToArray()).Single().Name == "SYCL0", "A single SYCL device must remain usable.");
 var otherDevices = ServerDeviceProbe.ParseDevices("CUDA0: GPU (8000 MiB, 7000 MiB free)\nCUDA1: GPU (12000 MiB, 11000 MiB free)");
 Check(ServerDeviceProbe.SelectDevices(otherDevices).Single().Name == "CUDA1", "Non-SYCL selection must retain its existing behavior.");
+Check(ServerDeviceProbe.SelectDevices(otherDevices, enableCudaMultiGpu: true).Select(d => d.Name).SequenceEqual(["CUDA0", "CUDA1"]), "Both CUDA devices must be selected when enabled.");
+Check(ServerDeviceProbe.SelectDevices(otherDevices.Take(1).ToArray(), enableCudaMultiGpu: true).Single().Name == "CUDA0", "A single CUDA device must remain usable.");
 
 var directory = Path.Combine(Path.GetTempPath(), "llama-parameters-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(directory);

@@ -30,6 +30,8 @@ public sealed partial class MainWindow : Window
     private int versionProbeGeneration;
     private int syclProbeGeneration;
     private bool savedSyclMultiGpu;
+    private bool savedCudaMultiGpu;
+    private string savedCudaServerPath = "";
     private string savedSyclServerPath = "";
     private bool trayAvailable;
     private bool allowClose;
@@ -365,6 +367,8 @@ public sealed partial class MainWindow : Window
             var settings = await settingsService.LoadAsync();
             savedSyclMultiGpu = settings.EnableSyclMultiGpu;
             savedSyclServerPath = settings.SyclMultiGpuServerPath;
+            savedCudaMultiGpu = settings.EnableCudaMultiGpu;
+            savedCudaServerPath = settings.CudaMultiGpuServerPath;
             ServerPath.Text = settings.ServerExePath;
             _ = RefreshSyclDevicesAsync();
             _ = RefreshServerVersionAsync();
@@ -527,7 +531,7 @@ public sealed partial class MainWindow : Window
 
     private async void ServerPath_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (SyclMultiGpuSwitch != null) await RefreshSyclDevicesAsync();
+        if (SyclMultiGpuSwitch != null && CudaMultiGpuSwitch != null) await RefreshSyclDevicesAsync();
     }
 
     private async Task RefreshSyclDevicesAsync()
@@ -537,6 +541,9 @@ public sealed partial class MainWindow : Window
         SyclMultiGpuSwitch.IsEnabled = false;
         SyclMultiGpuSwitch.IsOn = false;
         SyclMultiGpuPanel.Visibility = Visibility.Collapsed;
+        CudaMultiGpuSwitch.IsEnabled = false;
+        CudaMultiGpuSwitch.IsOn = false;
+        CudaMultiGpuPanel.Visibility = Visibility.Collapsed;
         if (!Path.IsPathFullyQualified(path) || !File.Exists(path) ||
             !string.Equals(Path.GetFileName(path), "llama-server.exe", StringComparison.OrdinalIgnoreCase))
         {
@@ -548,6 +555,14 @@ public sealed partial class MainWindow : Window
         {
             var devices = await ServerDeviceProbe.ListAsync(path);
             if (generation != syclProbeGeneration) return;
+            var cuda = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Where(devices, d => d.Name.StartsWith("CUDA", StringComparison.OrdinalIgnoreCase)));
+            if (cuda.Length >= 2)
+            {
+                CudaMultiGpuPanel.Visibility = Visibility.Visible;
+                CudaMultiGpuSwitch.IsOn = savedCudaMultiGpu && string.Equals(path, savedCudaServerPath, StringComparison.OrdinalIgnoreCase);
+                CudaMultiGpuSwitch.IsEnabled = true;
+                CudaMultiGpuHint.Text = "保存后重启服务生效";
+            }
             var sycl = System.Linq.Enumerable.ToArray(System.Linq.Enumerable.Where(devices, d => d.Name.StartsWith("SYCL", StringComparison.OrdinalIgnoreCase)));
             if (sycl.Length == 0) return;
             SyclMultiGpuPanel.Visibility = Visibility.Visible;
@@ -611,7 +626,9 @@ public sealed partial class MainWindow : Window
                 string id = device.Id ?? "";
                 bool npu = name.Contains("NPU", StringComparison.OrdinalIgnoreCase) ||
                     name.Contains("neural processing", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("IPU", StringComparison.OrdinalIgnoreCase);
+                    name.Contains("IPU", StringComparison.OrdinalIgnoreCase) ||
+                    (name.Contains("AI Boost", StringComparison.OrdinalIgnoreCase) &&
+                     (name.Contains("Intel", StringComparison.OrdinalIgnoreCase) || id.Contains("VEN_8086", StringComparison.OrdinalIgnoreCase)));
                 if (!npu) continue;
                 if (name.Contains("AMD", StringComparison.OrdinalIgnoreCase) || id.Contains("VEN_1022", StringComparison.OrdinalIgnoreCase))
                     AmdNpuTab.Visibility = Visibility.Visible;
@@ -860,10 +877,14 @@ public sealed partial class MainWindow : Window
             settings.GpuLayers = GpuLayers.Value < 0 ? null : (int)GpuLayers.Value;
             settings.EnableSyclMultiGpu = SyclMultiGpuSwitch.IsEnabled && SyclMultiGpuSwitch.IsOn;
             settings.SyclMultiGpuServerPath = settings.EnableSyclMultiGpu ? server : "";
+            settings.EnableCudaMultiGpu = CudaMultiGpuSwitch.IsEnabled && CudaMultiGpuSwitch.IsOn;
+            settings.CudaMultiGpuServerPath = settings.EnableCudaMultiGpu ? server : "";
             settings.MinimizeToTray = closeToTray;
             await settingsService.SaveAsync(settings);
             savedSyclMultiGpu = settings.EnableSyclMultiGpu;
             savedSyclServerPath = settings.SyclMultiGpuServerPath;
+            savedCudaMultiGpu = settings.EnableCudaMultiGpu;
+            savedCudaServerPath = settings.CudaMultiGpuServerPath;
             ShowSettingsMessage(InfoBarSeverity.Success, "设置已保存", serverController.IsRunning ? "服务设置将在重新启动服务后生效。" : "");
         }
         catch (Exception)
