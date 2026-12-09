@@ -7,6 +7,18 @@
         <Grid.Resources>
             <local:ModelStateColorConverter x:Key="ModelStateColorConverter" />
             <local:LoadingVisibilityConverter x:Key="LoadingVisibilityConverter" />
+            <DataTemplate x:Key="ModelKindTemplate">
+                <Grid HorizontalAlignment="Left" VerticalAlignment="Center">
+                    <Border BorderBrush="{ThemeResource SystemFillColorCautionBrush}" BorderThickness="1" CornerRadius="4" Padding="5,2"
+                            Visibility="{Binding IsDecisionModel, Converter={StaticResource LoadingVisibilityConverter}}">
+                        <TextBlock Text="决策模型" FontSize="11" Foreground="{ThemeResource SystemFillColorCautionBrush}" />
+                    </Border>
+                    <Border BorderBrush="{ThemeResource SystemFillColorSuccessBrush}" BorderThickness="1" CornerRadius="4" Padding="5,2"
+                            Visibility="{Binding IsDecisionModel, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}">
+                        <TextBlock Text="生成模型" FontSize="11" Foreground="{ThemeResource SystemFillColorSuccessBrush}" />
+                    </Border>
+                </Grid>
+            </DataTemplate>
             <Style x:Key="SettingsTabStyle" TargetType="RadioButton">
                 <Setter Property="Background" Value="Transparent" />
                 <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -61,7 +73,7 @@
                 <StackPanel Spacing="16" HorizontalAlignment="Stretch">
                     <Border x:Name="SettingsPanel" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                             BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
-                            CornerRadius="8" Padding="24">
+                            CornerRadius="8" Padding="24,8,24,24">
                     <StackPanel>
                     <StackPanel Orientation="Horizontal" Margin="-24,0,0,0">
                         <RadioButton x:Name="GpuTab" Content="GPU" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" IsChecked="True" Checked="SettingsTab_Checked" />
@@ -90,11 +102,6 @@
                         <Grid Grid.Row="1" Grid.Column="1" ColumnSpacing="8" ColumnDefinitions="*,Auto">
                             <TextBox x:Name="ModelsPath" AutomationProperties.Name="模型库目录" PlaceholderText="输入 GGUF 模型所在目录" />
                             <Button Grid.Column="1" Content="选择目录" Click="ChooseModels_Click" />
-                        </Grid>
-                        <TextBlock Grid.Row="2" Text="服务端口" VerticalAlignment="Center" />
-                        <Grid Grid.Row="2" Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                            <NumberBox x:Name="Port" AutomationProperties.Name="服务端口" Minimum="1" Maximum="65535" SpinButtonPlacementMode="Inline" />
-                            <Button Grid.Column="1" Content="测试端口" Click="TestPort_Click" />
                         </Grid>
                         <TextBlock Grid.Row="3" Text="最多同时加载的模型数" VerticalAlignment="Center" />
                         <NumberBox x:Name="MaxModels" Grid.Row="3" Grid.Column="1" AutomationProperties.Name="最多同时加载的模型数" Minimum="1" Maximum="64" SpinButtonPlacementMode="Inline" />
@@ -139,7 +146,7 @@
                     </StackPanel>
                         <StackPanel x:Name="AmdNpuSettingsContent" Visibility="Collapsed" Spacing="14" Margin="0,16,0,0">
                             <TextBlock Text="FastFlowLM" FontSize="18" FontWeight="SemiBold" />
-                            <TextBlock Text="代理监听本机端口，空闲时自动释放模型内存。修改设置后需重启 NPU 服务。" TextWrapping="Wrap" Opacity="0.7" />
+                            <TextBlock Text="配置 NPU 后端；空闲时自动释放模型内存。修改设置后需重启服务。" TextWrapping="Wrap" Opacity="0.7" />
                             <Grid ColumnDefinitions="180,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="20" RowSpacing="14">
                                 <TextBlock Text="FastFlowLM 可执行文件" VerticalAlignment="Center" />
                                 <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
@@ -150,11 +157,6 @@
                                 <Grid Grid.Row="1" Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
                                     <TextBox x:Name="FastFlowLmModelsPath" AutomationProperties.Name="NPU 模型库目录" PlaceholderText="FastFlowLM 模型目录" />
                                     <Button Grid.Column="1" Content="选择目录" Click="ChooseNpuModels_Click" />
-                                </Grid>
-                                <TextBlock Grid.Row="2" Text="代理端口" VerticalAlignment="Center" />
-                                <Grid Grid.Row="2" Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                                    <NumberBox x:Name="FastFlowLmPort" AutomationProperties.Name="FastFlowLM 服务端口" Minimum="1" Maximum="65535" SpinButtonPlacementMode="Inline" />
-                                    <Button Grid.Column="1" Content="测试端口" Click="TestNpuPort_Click" />
                                 </Grid>
                                 <StackPanel Grid.Row="3" Spacing="4" VerticalAlignment="Center">
                                     <TextBlock Text="默认上下文长度" />
@@ -177,8 +179,6 @@
                             <InfoBar x:Name="NpuSettingsMessage" IsOpen="False" IsClosable="True" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
                                 <Button Content="保存 NPU 设置" Click="SaveNpuSettings_Click" />
-                                <Button x:Name="StartNpuButton" Content="启动 NPU 服务" Click="StartNpu_Click" />
-                                <Button x:Name="StopNpuButton" Content="停止 NPU 服务" Click="StopNpu_Click" IsEnabled="False" />
                             </StackPanel>
                         </StackPanel>
                         <TextBlock x:Name="IntelNpuSettingsContent" Visibility="Collapsed" Text="配置将在后续版本提供。" Margin="0,16,0,0" />
@@ -190,6 +190,13 @@
                         <StackPanel Spacing="14">
                             <TextBlock Text="服务控制" FontSize="18" FontWeight="SemiBold" />
                             <TextBlock Text="使用已保存的设置启动或停止本地服务。" Opacity="0.7" TextWrapping="Wrap" />
+                            <Grid ColumnDefinitions="180,*" ColumnSpacing="8">
+                                <TextBlock Text="服务端口" VerticalAlignment="Center" />
+                                <StackPanel Grid.Column="1" Spacing="4">
+                                    <NumberBox x:Name="Port" AutomationProperties.Name="统一服务端口" Minimum="1" Maximum="65535" SpinButtonPlacementMode="Inline" ValueChanged="Port_ValueChanged" IsEnabled="False" />
+                                    <TextBlock Text="停止服务后可修改端口" FontSize="12" Opacity="0.7" />
+                                </StackPanel>
+                            </Grid>
                             <InfoBar x:Name="ServerMessage" IsOpen="False" IsClosable="True" />
                             <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Right">
                                 <Button x:Name="StartServerButton" Content="启动服务" Click="StartServer_Click" Style="{StaticResource AccentButtonStyle}" />
@@ -227,25 +234,28 @@
                             </StackPanel>
                             <InfoBar x:Name="ModelsMessage" IsOpen="False" IsClosable="True" />
                         </StackPanel>
-                        <Grid x:Name="GpuModelsHeader" Grid.Row="1" ColumnDefinitions="2*,3*,70,80,48" ColumnSpacing="8" Padding="12,8">
-                            <TextBlock Text="名称" FontWeight="SemiBold" />
-                            <TextBlock Grid.Column="1" Text="路径" FontWeight="SemiBold" />
-                            <TextBlock Grid.Column="2" Text="大小" FontWeight="SemiBold" />
-                            <TextBlock Grid.Column="3" Text="操作" FontWeight="SemiBold" />
-                            <TextBlock Grid.Column="4" Text="配置" FontWeight="SemiBold" />
+                        <Grid x:Name="GpuModelsHeader" Grid.Row="1" ColumnDefinitions="60,2*,3*,70,40,40" ColumnSpacing="8" Padding="12,8">
+                            <TextBlock Text="类型" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="1" Text="名称" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="2" Text="路径" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="3" Text="大小" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="4" Text="操作" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                            <TextBlock Grid.Column="5" Text="配置" FontWeight="SemiBold" HorizontalAlignment="Center" />
                         </Grid>
-                        <Grid x:Name="NpuModelsHeader" Grid.Row="1" ColumnDefinitions="2*,3*,70,80,48" ColumnSpacing="8" Padding="12,8" Visibility="Collapsed">
-                            <TextBlock Text="名称" FontWeight="SemiBold" />
-                            <TextBlock Grid.Column="1" Text="路径" FontWeight="SemiBold" />
-                            <TextBlock Grid.Column="2" Text="大小" FontWeight="SemiBold" />
-                            <TextBlock Grid.Column="3" Text="操作" FontWeight="SemiBold" />
-                            <TextBlock Grid.Column="4" Text="配置" FontWeight="SemiBold" />
+                        <Grid x:Name="NpuModelsHeader" Grid.Row="1" ColumnDefinitions="60,2*,3*,70,40,40" ColumnSpacing="8" Padding="12,8" Visibility="Collapsed">
+                            <TextBlock Text="类型" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="1" Text="名称" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="2" Text="路径" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="3" Text="大小" FontWeight="SemiBold" />
+                            <TextBlock Grid.Column="4" Text="操作" FontWeight="SemiBold" HorizontalAlignment="Center" />
+                            <TextBlock Grid.Column="5" Text="配置" FontWeight="SemiBold" HorizontalAlignment="Center" />
                         </Grid>
                         <ListView Grid.Row="2" x:Name="ModelsList" SelectionMode="None" HorizontalContentAlignment="Stretch">
                             <ListView.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid ColumnDefinitions="2*,3*,70,80,48" ColumnSpacing="8" Padding="0,8">
-                                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                                    <Grid ColumnDefinitions="60,2*,3*,70,40,40" ColumnSpacing="8" Padding="0,8">
+                                        <ContentControl Content="{Binding}" ContentTemplate="{StaticResource ModelKindTemplate}" VerticalContentAlignment="Center" HorizontalContentAlignment="Left" />
+                                        <Grid Grid.Column="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
                                             <TextBlock Text="{Binding Name, Mode=OneWay}" ToolTipService.ToolTip="{Binding Name, Mode=OneWay}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Visibility="{Binding EditingNameActive, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}" />
                                             <TextBox Text="{Binding EditingName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" KeyDown="RenameModel_KeyDown" Tag="{Binding}" AutomationProperties.Name="模型名称" Visibility="{Binding EditingNameActive, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}}" />
                                             <Button Grid.Column="2" Click="CopyModelName_Click" Tag="{Binding}" ToolTipService.ToolTip="复制模型名称" AutomationProperties.Name="复制模型名称" Padding="6">
@@ -255,9 +265,9 @@
                                                 <FontIcon Glyph="{Binding EditNameGlyph, Mode=OneWay}" FontSize="14" />
                                             </Button>
                                         </Grid>
-                                        <TextBlock Grid.Column="1" Text="{Binding Path}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                        <TextBlock Grid.Column="2" Text="{Binding SizeDisplay}" VerticalAlignment="Center" />
-                                        <Grid Grid.Column="3" Width="40" Height="40" HorizontalAlignment="Left">
+                                        <TextBlock Grid.Column="2" Text="{Binding Path}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="3" Text="{Binding SizeDisplay}" VerticalAlignment="Center" />
+                                        <Grid Grid.Column="4" Width="40" Height="40" HorizontalAlignment="Left">
                                             <Button Click="ToggleModel_Click" Tag="{Binding}" IsEnabled="{Binding CanToggle}"
                                                     Width="40" Height="40" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Padding="0"
                                                     Visibility="{Binding IsBusy, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}"
@@ -268,7 +278,7 @@
                                                           Foreground="{Binding ProgressState, Converter={StaticResource ModelStateColorConverter}}"
                                                           Visibility="{Binding IsBusy, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}}" />
                                         </Grid>
-                                        <Button Grid.Column="4" Click="ConfigureModel_Click" Tag="{Binding}" ToolTipService.ToolTip="配置模型" AutomationProperties.Name="配置模型">
+                                        <Button Grid.Column="5" Width="40" Height="40" Padding="0" Click="ConfigureModel_Click" Tag="{Binding}" ToolTipService.ToolTip="配置模型" AutomationProperties.Name="配置模型">
                                             <FontIcon Glyph="&#xE713;" />
                                         </Button>
                                     </Grid>
@@ -278,8 +288,9 @@
                         <ListView Grid.Row="2" x:Name="NpuModelsList" SelectionMode="None" HorizontalContentAlignment="Stretch" Visibility="Collapsed">
                             <ListView.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid ColumnDefinitions="2*,3*,70,80,48" ColumnSpacing="8" Padding="0,8">
-                                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                                    <Grid ColumnDefinitions="60,2*,3*,70,40,40" ColumnSpacing="8" Padding="0,8">
+                                        <ContentControl Content="{Binding}" ContentTemplate="{StaticResource ModelKindTemplate}" VerticalContentAlignment="Center" HorizontalContentAlignment="Left" />
+                                        <Grid Grid.Column="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
                                             <TextBlock Text="{Binding Name, Mode=OneWay}" ToolTipService.ToolTip="{Binding Name, Mode=OneWay}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Visibility="{Binding EditingNameActive, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}" />
                                             <TextBox Text="{Binding EditingName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" KeyDown="RenameNpuModel_KeyDown" Tag="{Binding}" AutomationProperties.Name="NPU 模型显示名称" Visibility="{Binding EditingNameActive, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}}" />
                                             <Button Grid.Column="1" Click="EditNpuModelName_Click" Tag="{Binding}" ToolTipService.ToolTip="{Binding EditNameLabel, Mode=OneWay}" AutomationProperties.Name="{Binding EditNameLabel, Mode=OneWay}" Padding="6">
@@ -289,12 +300,15 @@
                                                 <FontIcon Glyph="&#xE8C8;" FontSize="14" />
                                             </Button>
                                         </Grid>
-                                        <TextBlock Grid.Column="1" Text="{Binding Path}" ToolTipService.ToolTip="{Binding Path}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                                        <TextBlock Grid.Column="2" Text="{Binding SizeDisplay}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="3" IsEnabled="False" Width="40" Height="40" Padding="0" ToolTipService.ToolTip="NPU 模型操作尚未接入" AutomationProperties.Name="NPU 模型操作尚未接入">
-                                            <FontIcon FontFamily="Segoe UI Symbol" FontSize="16" Glyph="&#x25B6;" />
-                                        </Button>
-                                        <Button Grid.Column="4" IsEnabled="False" ToolTipService.ToolTip="NPU 模型配置尚未接入" AutomationProperties.Name="NPU 模型配置尚未接入">
+                                        <TextBlock Grid.Column="2" Text="{Binding Path}" ToolTipService.ToolTip="{Binding Path}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="3" Text="{Binding SizeDisplay}" VerticalAlignment="Center" />
+                                        <Grid Grid.Column="4" Width="40" Height="40" HorizontalAlignment="Left">
+                                            <Button Click="ToggleNpuModel_Click" Tag="{Binding}" IsEnabled="{Binding CanToggle, Mode=OneWay}" Width="40" Height="40" Padding="0" ToolTipService.ToolTip="{Binding ActionLabel, Mode=OneWay}" AutomationProperties.Name="{Binding ActionLabel, Mode=OneWay}" Visibility="{Binding IsBusy, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}">
+                                                <FontIcon FontFamily="Segoe UI Symbol" FontSize="16" Glyph="{Binding ActionGlyph, Mode=OneWay}" Foreground="{Binding RuntimeState, Mode=OneWay, Converter={StaticResource ModelStateColorConverter}}" />
+                                            </Button>
+                                            <ProgressRing Width="20" Height="20" IsActive="True" Visibility="{Binding IsBusy, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}}" />
+                                        </Grid>
+                                        <Button Grid.Column="5" Width="40" Height="40" Padding="0" IsEnabled="False" ToolTipService.ToolTip="NPU 模型配置尚未接入" AutomationProperties.Name="NPU 模型配置尚未接入">
                                             <FontIcon Glyph="&#xE713;" />
                                         </Button>
                                     </Grid>
@@ -303,6 +317,7 @@
                         </ListView>
                         <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                             <Button x:Name="OpenModelConfigButton" Content="打开配置文件" Click="OpenModelConfig_Click" />
+                            <Button Content="打开模型类型清单" Click="OpenDecisionModels_Click" ToolTipService.ToolTip="修改后点击刷新模型库" />
                             <Button x:Name="RefreshModelsButton" Content="刷新模型库"
                                     Style="{StaticResource AccentButtonStyle}" Click="RefreshModels_Click" />
                         </StackPanel>

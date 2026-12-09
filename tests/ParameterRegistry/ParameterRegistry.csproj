@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../../llamapanel/Assets/decision-models.json" Link="Assets/decision-models.json" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="../../src/LlamaManager.Infrastructure/LlamaManager.Infrastructure.csproj" />
   </ItemGroup>
 </Project>

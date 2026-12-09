@@ -25,7 +25,6 @@ public partial class App : Application
     private readonly System.Collections.Generic.Dictionary<string, string> trayModels = new(StringComparer.OrdinalIgnoreCase);
     private bool refreshingTrayModels;
     private bool trayModelsAvailable;
-    private System.Threading.Tasks.Task? startluxStartup;
 
     public App() => InitializeComponent();
 
@@ -42,7 +41,6 @@ public partial class App : Application
             return;
         }
         instance.Activated += (_, _) => window?.DispatcherQueue.TryEnqueue(RestoreWindow);
-        startluxStartup = ChangeStartluxStateIfPresentAsync("start");
 
         bool trayReady = false;
         try
@@ -72,7 +70,7 @@ public partial class App : Application
         if (!trayReady) window.ShowTrayUnavailable();
     }
 
-    private static async System.Threading.Tasks.Task ChangeStartluxStateIfPresentAsync(string action)
+    internal static async System.Threading.Tasks.Task ChangeStartluxStateIfPresentAsync(string action)
     {
         try
         {
@@ -244,8 +242,6 @@ public partial class App : Application
     private async System.Threading.Tasks.Task FinishExitAsync()
     {
         if (window == null || !await window.PrepareExitAsync()) return;
-        if (startluxStartup != null) await startluxStartup;
-        await ChangeStartluxStateIfPresentAsync("stop");
         tray?.Dispose(); tray = null;
         trayIcon?.Dispose(); trayIcon = null;
         window.AllowClose();

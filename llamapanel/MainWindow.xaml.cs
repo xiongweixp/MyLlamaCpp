@@ -25,6 +25,7 @@ public sealed partial class MainWindow : Window
     private readonly FastFlowLmModelLibrary npuModelLibrary = new();
     private readonly FastFlowLmProxy npuProxy = new();
     private readonly ServerController serverController = new(GetServerDataDirectory());
+    private readonly UnifiedProxy unifiedProxy;
     private bool settingsLoaded;
     private bool scanningModels;
     private int versionProbeGeneration;
@@ -43,12 +44,13 @@ public sealed partial class MainWindow : Window
     private bool showingExitDialog;
     private readonly AutostartService autostartService = new();
     private readonly System.Threading.SemaphoreSlim settingsEditGate = new(1, 1);
+    private Task portSaveTask = Task.CompletedTask;
     public event Action<string, string>? ServiceStateChanged;
     private bool pollingModelStates;
+    private bool pollingNpuModelStates;
     private bool monitoringService;
     private int healthFailures;
     private int activePort;
-    private int activeModelLimit;
     private int serviceStateVersion;
     private string serviceState = "stopped";
     private readonly DispatcherTimer serviceMonitorTimer = new() { Interval = TimeSpan.FromSeconds(5) };
@@ -78,6 +80,9 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        unifiedProxy = new UnifiedProxy(serverController, npuProxy, token => DecisionModelCatalog.LoadOrCreateAsync(
+            GetServerDataDirectory(), Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"), token));
+        unifiedProxy.LogLine += line => pendingLogLines.Enqueue((DateTimeOffset.Now, line));
         ConfigureParameterInput(ModelContext, ModelParameterRegistry.Context);
         ConfigureParameterInput(ModelGpuLayers, ModelParameterRegistry.GpuLayers);
         ConfigureParameterInput(ModelParallel, ModelParameterRegistry.Parallel);
@@ -105,7 +110,7 @@ public sealed partial class MainWindow : Window
         };
         logTimer.Tick += (_, _) => FlushLogLines();
         logTimer.Start();
-        modelStateTimer.Tick += async (_, _) => await RefreshModelStatesAsync();
+        modelStateTimer.Tick += async (_, _) => { await RefreshModelStatesAsync(); await RefreshNpuModelStatesAsync(); };
         modelStateTimer.Start();
         serviceMonitorTimer.Tick += async (_, _) => await MonitorServiceAsync();
         serviceMonitorTimer.Start();
@@ -113,7 +118,7 @@ public sealed partial class MainWindow : Window
         {
             SetServiceState("failed", "服务异常退出");
             StartServerButton.IsEnabled = true;
-            StopServerButton.IsEnabled = false;
+            StopServerButton.IsEnabled = unifiedProxy.IsRunning;
             ServerMessage.Severity = InfoBarSeverity.Error;
             ServerMessage.Title = "服务异常退出";
             ServerMessage.Message = "请检查端口、模型目录和服务程序后重试。";
@@ -145,8 +150,10 @@ public sealed partial class MainWindow : Window
         try
         {
             SetServiceState("stopping", "服务停止中");
+            await unifiedProxy.StopAsync();
             await npuProxy.StopAsync();
             await serverController.StopAsync();
+            await App.ChangeStartluxStateIfPresentAsync("stop");
             SetServiceState("stopped", "服务已停止");
             return true;
         }
@@ -165,39 +172,47 @@ public sealed partial class MainWindow : Window
     private void SetServiceState(string state, string text, string? trayIconState = null)
     {
         if (serviceState != state) { serviceState = state; serviceStateVersion++; }
+        UpdatePortEnabled();
         ServerStatus.Text = text;
         ServiceStateChanged?.Invoke(trayIconState ?? state, text);
     }
 
+    private void UpdatePortEnabled()
+    {
+        Port.IsEnabled = settingsLoaded && !exiting && (serviceState is "stopped" or "failed") &&
+            !unifiedProxy.IsRunning && !serverController.IsRunning && !npuProxy.IsRunning;
+    }
+
     private async Task MonitorServiceAsync()
     {
-        if (monitoringService || serviceState is not ("running" or "unresponsive") || !serverController.IsRunning) return;
+        if (monitoringService || serviceState is not ("running" or "unresponsive") || !unifiedProxy.IsRunning) return;
         monitoringService = true;
         int version = serviceStateVersion;
         try
         {
             try
             {
-                await serverController.CheckHealthAsync();
+                if (serverController.IsRunning) await serverController.CheckHealthAsync();
+                else if (!npuProxy.IsRunning) throw new InvalidOperationException("没有正在运行的后端。");
                 if (version != serviceStateVersion) return;
                 healthFailures = 0;
             }
             catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or OperationCanceledException or InvalidOperationException)
             {
-                if (version != serviceStateVersion || !serverController.IsRunning) return;
+                if (version != serviceStateVersion || !unifiedProxy.IsRunning) return;
                 if (++healthFailures >= 3) SetServiceState("unresponsive", "服务无响应 · 建议检查服务");
                 return;
             }
 
             try
             {
-                var states = await serverController.GetModelStatesAsync();
+                var states = await unifiedProxy.GetModelStatesAsync();
                 if (version != serviceStateVersion) return;
                 int loaded = System.Linq.Enumerable.Count(states.Values, s => s is "loaded" or "sleeping");
                 int loading = System.Linq.Enumerable.Count(states.Values, s => s == "loading");
                 string loadingText = loading > 0 ? $" · {loading} 个加载中" : "";
                 string iconState = loading > 0 ? "model-loading" : loaded > 0 ? "model-loaded" : "running";
-                SetServiceState("running", $"运行中 {activePort} 端口 · {loaded}/{activeModelLimit} 已加载{loadingText}", iconState);
+                SetServiceState("running", $"运行中 {activePort} 端口 · {loaded} 个已加载{loadingText}", iconState);
             }
             catch (Exception ex) when (ex is System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException or System.Collections.Generic.KeyNotFoundException)
             {
@@ -277,19 +292,42 @@ public sealed partial class MainWindow : Window
         ServerMessage.IsOpen = false;
         try
         {
+            await portSaveTask;
             var settings = await settingsService.LoadAsync();
+            if (double.IsNaN(Port.Value) || Port.Value != settings.Port)
+                throw new InvalidOperationException("服务端口无效或未能保存，请检查后重试。");
             if (exiting) return;
-            await serverController.StartAsync(settings);
+            if (unifiedProxy.IsRunning) { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); }
+            if (string.IsNullOrWhiteSpace(settings.ServerExePath) != string.IsNullOrWhiteSpace(settings.ModelsDirectory))
+                throw new InvalidOperationException("请同时设置 llama-server 程序和 GPU 模型目录。");
+            if (string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) != string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory))
+                throw new InvalidOperationException("请同时设置 FLM 程序和 NPU 模型目录。");
+            if (string.IsNullOrWhiteSpace(settings.ServerExePath) && string.IsNullOrWhiteSpace(settings.FastFlowLmExePath))
+                throw new InvalidOperationException("请至少配置一个推理引擎。");
+            if (!string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && !string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory))
+            {
+                do
+                {
+                    var probe = new TcpListener(IPAddress.Loopback, 0);
+                    probe.Start();
+                    settings.FastFlowLmPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+                    probe.Stop();
+                } while (settings.FastFlowLmPort == settings.Port);
+                await npuProxy.StartAsync(settings);
+            }
+            if (!string.IsNullOrWhiteSpace(settings.ServerExePath)) await serverController.StartAsync(settings, internalOnly: true);
+            await unifiedProxy.StartAsync(settings);
+            if (serverController.IsRunning) await App.ChangeStartluxStateIfPresentAsync("start");
             if (exiting) return;
             activePort = settings.Port;
-            activeModelLimit = settings.MaxLoadedModels;
             healthFailures = 0;
-            SetServiceState("running", $"服务运行中 · 0.0.0.0:{settings.Port}");
+            SetServiceState("running", $"服务运行中 · {(unifiedProxy.LocalOnly ? "127.0.0.1" : "0.0.0.0")}:{settings.Port}");
             StopServerButton.IsEnabled = true;
             _ = MonitorServiceAsync();
         }
         catch (Exception ex)
         {
+            try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await serverController.StopAsync(); await App.ChangeStartluxStateIfPresentAsync("stop"); } catch (Exception) { }
             SetServiceState("failed", "服务启动失败");
             ServerMessage.Severity = InfoBarSeverity.Error;
             ServerMessage.Title = "服务启动失败";
@@ -304,11 +342,11 @@ public sealed partial class MainWindow : Window
 
     private async Task StopServerAsync()
     {
-        if (exiting || serviceState is not ("running" or "unresponsive" or "failed") || !serverController.IsRunning) return;
+        if (exiting || serviceState is not ("running" or "unresponsive" or "failed") || (!serverController.IsRunning && !unifiedProxy.IsRunning && !npuProxy.IsRunning)) return;
         StartServerButton.IsEnabled = false;
         StopServerButton.IsEnabled = false;
         SetServiceState("stopping", "服务停止中");
-        try { await serverController.StopAsync(); SetServiceState("stopped", "服务已停止"); }
+        try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await serverController.StopAsync(); await App.ChangeStartluxStateIfPresentAsync("stop"); SetServiceState("stopped", "服务已停止"); }
         catch (Exception) { SetServiceState("failed", "服务停止失败"); }
         finally { StartServerButton.IsEnabled = true; }
     }
@@ -322,7 +360,7 @@ public sealed partial class MainWindow : Window
         "failed" => "故障",
         _ => "已停止"
     };
-    public string TrayPort => serverController.IsRunning && activePort > 0 ? activePort.ToString() : "--";
+    public string TrayPort => unifiedProxy.IsRunning && activePort > 0 ? activePort.ToString() : "--";
     public void ShowClipboardUnavailable()
     {
         ServerMessage.Severity = InfoBarSeverity.Error;
@@ -331,11 +369,12 @@ public sealed partial class MainWindow : Window
         ServerMessage.IsOpen = true;
     }
     public bool CanStartFromTray => !exiting && (serviceState is "stopped" or "failed") && !serverController.IsRunning;
-    public bool CanStopFromTray => !exiting && (serviceState is "running" or "unresponsive" or "failed") && serverController.IsRunning;
-    public bool CanControlModelsFromTray => !exiting && serviceState == "running" && serverController.IsRunning && !modelActionPending;
+    public bool IsLlamaBackendRunning => serverController.IsRunning;
+    public bool CanStopFromTray => !exiting && (serviceState is "running" or "unresponsive" or "failed") && (serverController.IsRunning || unifiedProxy.IsRunning || npuProxy.IsRunning);
+    public bool CanControlModelsFromTray => !exiting && serviceState == "running" && unifiedProxy.IsRunning && !modelActionPending;
     public Task StartFromTrayAsync() => StartServerAsync();
     public Task StopFromTrayAsync() => StopServerAsync();
-    public Task<System.Collections.Generic.IReadOnlyDictionary<string, string>> GetTrayModelsAsync() => serverController.GetModelStatesAsync();
+    public Task<System.Collections.Generic.IReadOnlyDictionary<string, string>> GetTrayModelsAsync() => unifiedProxy.GetModelStatesAsync();
 
     public async Task ChangeTrayModelAsync(string name, bool load)
     {
@@ -343,7 +382,7 @@ public sealed partial class MainWindow : Window
         modelActionPending = true;
         try
         {
-            await serverController.SetModelLoadedAsync(name, load);
+            await unifiedProxy.ChangeModelAsync(name, load);
             _ = MonitorServiceAsync();
             await RefreshModelStatesAsync();
         }
@@ -375,7 +414,6 @@ public sealed partial class MainWindow : Window
             ModelsPath.Text = settings.ModelsDirectory;
             FastFlowLmPath.Text = settings.FastFlowLmExePath;
             FastFlowLmModelsPath.Text = settings.FastFlowLmModelsDirectory;
-            FastFlowLmPort.Value = settings.FastFlowLmPort;
             FastFlowLmContext.Value = settings.FastFlowLmContextSize;
             FastFlowLmIdleShutdown.Value = settings.FastFlowLmIdleShutdownSeconds;
             FastFlowLmPowerMode.SelectedIndex = settings.FastFlowLmPowerMode switch { "balanced" => 1, "powersaver" => 2, "turbo" => 3, _ => 0 };
@@ -390,6 +428,7 @@ public sealed partial class MainWindow : Window
             CloseToTraySwitch.IsOn = closeToTray;
             updatingCloseToTraySwitch = false;
             settingsLoaded = true;
+            UpdatePortEnabled();
             SaveButton.IsEnabled = true;
             CloseToTraySwitch.IsEnabled = trayAvailable;
             updatingStartServerWithAppSwitch = true;
@@ -691,14 +730,6 @@ public sealed partial class MainWindow : Window
             NpuSettingsMessage.IsOpen = true;
             return;
         }
-        if (double.IsNaN(FastFlowLmPort.Value) || FastFlowLmPort.Value < 1 || FastFlowLmPort.Value > 65535 || FastFlowLmPort.Value != Math.Truncate(FastFlowLmPort.Value))
-        {
-            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
-            NpuSettingsMessage.Title = "端口无效";
-            NpuSettingsMessage.Message = "请输入 1–65535 之间的整数。";
-            NpuSettingsMessage.IsOpen = true;
-            return;
-        }
         if (double.IsNaN(FastFlowLmContext.Value) || FastFlowLmContext.Value < 0 || FastFlowLmContext.Value > 1048576 || FastFlowLmContext.Value != Math.Truncate(FastFlowLmContext.Value) ||
             double.IsNaN(FastFlowLmIdleShutdown.Value) || FastFlowLmIdleShutdown.Value < 0 || FastFlowLmIdleShutdown.Value > 86400 || FastFlowLmIdleShutdown.Value != Math.Truncate(FastFlowLmIdleShutdown.Value) ||
             FastFlowLmPowerMode.SelectedItem is not ComboBoxItem { Tag: string })
@@ -715,14 +746,13 @@ public sealed partial class MainWindow : Window
             var settings = await settingsService.LoadAsync();
             settings.FastFlowLmExePath = executable;
             settings.FastFlowLmModelsDirectory = directory;
-            settings.FastFlowLmPort = (int)FastFlowLmPort.Value;
             settings.FastFlowLmContextSize = (int)FastFlowLmContext.Value;
             settings.FastFlowLmIdleShutdownSeconds = (int)FastFlowLmIdleShutdown.Value;
             settings.FastFlowLmPowerMode = (string)((ComboBoxItem)FastFlowLmPowerMode.SelectedItem).Tag;
             await settingsService.SaveAsync(settings);
             NpuSettingsMessage.Severity = InfoBarSeverity.Success;
             NpuSettingsMessage.Title = "NPU 设置已保存";
-            NpuSettingsMessage.Message = npuProxy.IsRunning ? "重启 NPU 服务后生效。" : "启动 NPU 服务后生效。";
+            NpuSettingsMessage.Message = unifiedProxy.IsRunning ? "重启服务后生效。" : "启动服务后生效。";
         }
         catch (Exception)
         {
@@ -731,77 +761,6 @@ public sealed partial class MainWindow : Window
             NpuSettingsMessage.Message = "请检查应用数据目录的权限和磁盘空间。";
         }
         finally { settingsEditGate.Release(); NpuSettingsMessage.IsOpen = true; }
-    }
-
-    private async void StartNpu_Click(object sender, RoutedEventArgs e)
-    {
-        StartNpuButton.IsEnabled = false;
-        try
-        {
-            await npuProxy.StartAsync(await settingsService.LoadAsync());
-            StopNpuButton.IsEnabled = true;
-            NpuSettingsMessage.Severity = InfoBarSeverity.Success;
-            NpuSettingsMessage.Title = "NPU 服务已启动";
-            NpuSettingsMessage.Message = "代理仅监听本机；客户端使用已保存的代理端口。";
-        }
-        catch (Exception ex)
-        {
-            StartNpuButton.IsEnabled = true;
-            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
-            NpuSettingsMessage.Title = "NPU 服务启动失败";
-            NpuSettingsMessage.Message = ex.Message;
-        }
-        NpuSettingsMessage.IsOpen = true;
-    }
-
-    private async void StopNpu_Click(object sender, RoutedEventArgs e)
-    {
-        StopNpuButton.IsEnabled = false;
-        try
-        {
-            await npuProxy.StopAsync();
-            StartNpuButton.IsEnabled = true;
-            NpuSettingsMessage.Severity = InfoBarSeverity.Informational;
-            NpuSettingsMessage.Title = "NPU 服务已停止";
-            NpuSettingsMessage.Message = "";
-        }
-        catch (Exception ex)
-        {
-            StopNpuButton.IsEnabled = true;
-            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
-            NpuSettingsMessage.Title = "NPU 服务停止失败";
-            NpuSettingsMessage.Message = ex.Message;
-        }
-        NpuSettingsMessage.IsOpen = true;
-    }
-
-    private void TestNpuPort_Click(object sender, RoutedEventArgs e)
-    {
-        if (double.IsNaN(FastFlowLmPort.Value) || FastFlowLmPort.Value < 1 || FastFlowLmPort.Value > 65535 || FastFlowLmPort.Value != Math.Truncate(FastFlowLmPort.Value))
-        {
-            NpuSettingsMessage.Severity = InfoBarSeverity.Error;
-            NpuSettingsMessage.Title = "端口无效";
-            NpuSettingsMessage.Message = "请输入 1–65535 之间的整数。";
-        }
-        else
-        {
-            var listener = new TcpListener(IPAddress.Any, (int)FastFlowLmPort.Value) { ExclusiveAddressUse = true };
-            try
-            {
-                listener.Start();
-                NpuSettingsMessage.Severity = InfoBarSeverity.Success;
-                NpuSettingsMessage.Title = "端口当前可用";
-                NpuSettingsMessage.Message = "启动服务时仍需再次检查端口。";
-            }
-            catch (SocketException)
-            {
-                NpuSettingsMessage.Severity = InfoBarSeverity.Error;
-                NpuSettingsMessage.Title = "端口不可用";
-                NpuSettingsMessage.Message = "请关闭占用该端口的程序，或选择其他端口。";
-            }
-            finally { listener.Stop(); }
-        }
-        NpuSettingsMessage.IsOpen = true;
     }
 
     private async void ChooseModels_Click(object sender, RoutedEventArgs e)
@@ -894,26 +853,30 @@ public sealed partial class MainWindow : Window
         finally { settingsEditGate.Release(); SaveButton.IsEnabled = true; }
     }
 
-    private void TestPort_Click(object sender, RoutedEventArgs e)
+    private void Port_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
-        if (double.IsNaN(Port.Value) || Port.Value < 1 || Port.Value > 65535 || Port.Value != Math.Truncate(Port.Value))
-        {
-            ShowSettingsMessage(InfoBarSeverity.Error, "端口无效", "请输入 1–65535 之间的整数。");
-            return;
-        }
+        if (!settingsLoaded || double.IsNaN(args.NewValue) || args.NewValue < 1 || args.NewValue > 65535 || args.NewValue != Math.Truncate(args.NewValue)) return;
+        portSaveTask = SavePortAsync();
+    }
 
-        var listener = new TcpListener(IPAddress.Any, (int)Port.Value);
+    private async Task SavePortAsync()
+    {
+        await settingsEditGate.WaitAsync();
         try
         {
-            listener.ExclusiveAddressUse = true;
-            listener.Start();
-            ShowSettingsMessage(InfoBarSeverity.Success, "端口当前可用", "启动服务时仍会再次检查端口。");
+            if (double.IsNaN(Port.Value) || Port.Value < 1 || Port.Value > 65535 || Port.Value != Math.Truncate(Port.Value)) return;
+            var settings = await settingsService.LoadAsync();
+            settings.Port = (int)Port.Value;
+            await settingsService.SaveAsync(settings);
         }
-        catch (SocketException)
+        catch (Exception ex)
         {
-            ShowSettingsMessage(InfoBarSeverity.Error, "端口不可用", "请关闭占用该端口的程序，或选择其他端口后重试。");
+            ServerMessage.Severity = InfoBarSeverity.Error;
+            ServerMessage.Title = "保存端口失败";
+            ServerMessage.Message = ex.Message;
+            ServerMessage.IsOpen = true;
         }
-        finally { listener.Stop(); }
+        finally { settingsEditGate.Release(); }
     }
 
     private void ShowSettingsMessage(InfoBarSeverity severity, string title, string message)
@@ -951,6 +914,23 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OpenDecisionModels_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var directory = GetServerDataDirectory();
+            var path = DecisionModelCatalog.EnsureFile(directory, Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"));
+            NotepadLauncher.Open(path);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "无法打开模型类型清单";
+            ModelsMessage.Message = ex.Message;
+            ModelsMessage.IsOpen = true;
+        }
+    }
+
     private async Task RefreshModelsAsync()
     {
         if (scanningModels) return;
@@ -962,6 +942,19 @@ public sealed partial class MainWindow : Window
         try
         {
             var settings = await settingsService.LoadAsync();
+            System.Collections.Generic.IReadOnlySet<string> decisionModels;
+            try
+            {
+                decisionModels = await DecisionModelCatalog.LoadOrCreateAsync(GetServerDataDirectory(), Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                ModelsMessage.Severity = InfoBarSeverity.Error;
+                ModelsMessage.Title = "无法读取决策模型清单";
+                ModelsMessage.Message = ex.Message;
+                ModelsMessage.IsOpen = true;
+                return;
+            }
             bool npuConfigured = !string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && !string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory);
             NpuModelsTab.Visibility = npuConfigured ? Visibility.Visible : Visibility.Collapsed;
             if (!npuConfigured && NpuModelsTab.IsChecked == true) GpuModelsTab.IsChecked = true;
@@ -972,14 +965,16 @@ public sealed partial class MainWindow : Window
                 var npuModels = await npuModelLibrary.ScanAsync(settings.FastFlowLmModelsDirectory);
                 foreach (var npuModel in npuModels)
                 {
+                    npuModel.IsDecisionModel = decisionModels.Contains(npuModel.NativeName);
                     var savedName = System.Linq.Enumerable.FirstOrDefault(settings.FastFlowLmModelNames ?? new(), pair => string.Equals(pair.Key, npuModel.Path, StringComparison.OrdinalIgnoreCase)).Value;
                     if (!string.IsNullOrWhiteSpace(savedName)) npuModel.SetName(savedName);
                 }
                 NpuModelsList.ItemsSource = npuModels;
                 ModelsMessage.Severity = InfoBarSeverity.Informational;
                 ModelsMessage.Title = $"发现 {npuModels.Count} 个 NPU 模型";
-                ModelsMessage.Message = "NPU 模型操作和配置尚未接入。";
+                ModelsMessage.Message = "模型状态由服务提供。";
                 ModelsMessage.IsOpen = true;
+                await RefreshNpuModelStatesAsync();
                 return;
             }
             if (string.IsNullOrWhiteSpace(settings.ModelsDirectory) || !Directory.Exists(settings.ModelsDirectory))
@@ -994,6 +989,7 @@ public sealed partial class MainWindow : Window
             var profiles = await profileService.LoadAsync();
             foreach (var model in models)
             {
+                model.IsDecisionModel = decisionModels.Contains(model.NativeName);
                 var profile = System.Linq.Enumerable.FirstOrDefault(profiles, p => string.Equals(p.ModelPath, model.Path, StringComparison.OrdinalIgnoreCase));
                 if (profile != null) model.SetName(profile.Name);
             }
@@ -1012,6 +1008,60 @@ public sealed partial class MainWindow : Window
             ModelsMessage.IsOpen = true;
         }
         finally { scanningModels = false; RefreshModelsButton.IsEnabled = true; GpuModelsTab.IsEnabled = true; NpuModelsTab.IsEnabled = true; }
+    }
+
+    private async Task RefreshNpuModelStatesAsync()
+    {
+        if (pollingNpuModelStates || modelActionPending || ModelsPanel.Visibility != Visibility.Visible || NpuModelsList.ItemsSource is not System.Collections.Generic.IEnumerable<FastFlowLmModel> models) return;
+        pollingNpuModelStates = true;
+        try
+        {
+            if (!unifiedProxy.IsRunning || !npuProxy.IsRunning)
+            {
+                foreach (var model in models) model.RuntimeState = "服务未运行";
+                return;
+            }
+            var mappings = await npuProxy.GetMappingsAsync();
+            var loaded = await npuProxy.GetLoadedModelTagsAsync();
+            foreach (var model in models)
+            {
+                var mapping = System.Linq.Enumerable.FirstOrDefault(mappings, item => string.Equals(item.Path, model.Path, StringComparison.OrdinalIgnoreCase));
+                model.RuntimeState = mapping == null ? "未匹配 FLM 模型" : loaded.Contains(mapping.Tag) ? "已加载" : "未加载";
+            }
+        }
+        catch (Exception ex) when (ex is IOException or System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException or System.Collections.Generic.KeyNotFoundException)
+        {
+            foreach (var model in models) model.RuntimeState = "状态不可用";
+        }
+        finally { pollingNpuModelStates = false; }
+    }
+
+    private async void ToggleNpuModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: FastFlowLmModel model } || !model.CanToggle || modelActionPending) return;
+        bool load = model.RuntimeState == "未加载";
+        modelActionPending = true;
+        model.RuntimeState = load ? "加载中" : "卸载中";
+        try
+        {
+            await unifiedProxy.ChangeModelAsync(model.Name, load);
+            ModelsMessage.Severity = InfoBarSeverity.Success;
+            ModelsMessage.Title = load ? "NPU 模型已加载" : "NPU 模型已卸载";
+            ModelsMessage.Message = "";
+        }
+        catch (Exception ex)
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "NPU 模型操作失败";
+            ModelsMessage.Message = ex.Message;
+        }
+        finally
+        {
+            modelActionPending = false;
+            ModelsMessage.IsOpen = true;
+            await RefreshNpuModelStatesAsync();
+            await RefreshModelStatesAsync();
+        }
     }
 
     private async void ConfigureModel_Click(object sender, RoutedEventArgs e)
@@ -1155,7 +1205,7 @@ public sealed partial class MainWindow : Window
         if (selectedModel == model) UpdateDrawerState(model);
         try
         {
-            await serverController.SetModelLoadedAsync(model.ActiveName, load);
+            await unifiedProxy.ChangeModelAsync(model.ActiveName, load);
             _ = MonitorServiceAsync();
             if (!load) _ = ClearStalledUnloadAsync(model, model.UnloadAttempt);
             if (selectedModel == model) ShowModelConfigMessage(InfoBarSeverity.Informational, load ? "已发送加载请求" : "已发送卸载请求", "实际状态以服务返回为准。");

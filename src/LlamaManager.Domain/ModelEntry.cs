@@ -5,6 +5,7 @@ namespace LlamaManager.Domain;
 public sealed record ModelEntry(string NativeName, string Path, long SizeBytes, bool IsComplete, bool HasProjector,
     string? DsparkDraftModelPath = null, bool DsparkAmbiguous = false) : INotifyPropertyChanged
 {
+    public bool IsDecisionModel { get; set; }
     private string? configuredName;
     private bool editingName;
     public string Name => configuredName ?? NativeName;

@@ -5,6 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\LlamaManager.Domain\LlamaManager.Domain.csproj" />
     <ProjectReference Include="..\LlamaManager.Core\LlamaManager.Core.csproj" />
     <ProjectReference Include="..\LlamaManager.Interop\LlamaManager.Interop.csproj" />

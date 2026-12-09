@@ -4,8 +4,10 @@ namespace LlamaManager.Infrastructure;
 
 public sealed class FastFlowLmModel(string nativeName, string path, long sizeBytes, bool hasConfig, bool hasTokenizer) : INotifyPropertyChanged
 {
+    public bool IsDecisionModel { get; set; }
     private string? configuredName;
     private bool editingNameActive;
+    private string runtimeState = "服务未运行";
     public string NativeName { get; } = nativeName;
     public string Name => configuredName ?? NativeName;
     public string Path { get; } = path;
@@ -20,6 +22,20 @@ public sealed class FastFlowLmModel(string nativeName, string path, long sizeByt
     }
     public string EditNameGlyph => editingNameActive ? "\uE73E" : "\uE70F";
     public string EditNameLabel => editingNameActive ? "保存显示名称" : "修改显示名称";
+    public string RuntimeState
+    {
+        get => runtimeState;
+        set
+        {
+            if (runtimeState == value) return;
+            runtimeState = value;
+            foreach (var name in new[] { nameof(RuntimeState), nameof(CanToggle), nameof(IsBusy), nameof(ActionLabel), nameof(ActionGlyph) }) OnChanged(name);
+        }
+    }
+    public bool CanToggle => runtimeState is "未加载" or "已加载";
+    public bool IsBusy => runtimeState is "加载中" or "卸载中";
+    public string ActionLabel => runtimeState == "已加载" ? "卸载模型" : runtimeState == "未加载" ? "加载模型" : runtimeState;
+    public string ActionGlyph => runtimeState == "已加载" ? "\u23CF" : "\u25B6";
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnChanged(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     public void SetName(string name) { configuredName = name; EditingName = name; OnChanged(nameof(Name)); OnChanged(nameof(EditingName)); }

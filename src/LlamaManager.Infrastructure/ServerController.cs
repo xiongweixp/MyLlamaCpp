@@ -18,7 +18,9 @@ public sealed class ServerController : IDisposable
     private string? sessionPreset;
     private string? sessionModelsDirectory;
     private IReadOnlyDictionary<string, string> activeModelNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlyDictionary<string, string> activeNativeNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     public string GetActiveModelName(string path, string fallback) => activeModelNames.TryGetValue(path, out var name) ? name : fallback;
+    public IReadOnlyDictionary<string, string> ActiveNativeNames => activeNativeNames;
     private Process? process;
     private ProcessJob? job;
     private ServerLogWriter? logWriter;
@@ -27,6 +29,7 @@ public sealed class ServerController : IDisposable
     private CancellationTokenSource? idleMonitorCancellation;
     private Task? idleMonitor;
     private int port;
+    public int BackendPort => port;
     private bool stopping;
     private readonly ConcurrentQueue<string> recentOutput = new();
     public event Action<string>? LogLine;
@@ -93,7 +96,7 @@ public sealed class ServerController : IDisposable
         this.dataDirectory = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LlamaManager");
     }
 
-    public async Task StartAsync(AppSettings settings, CancellationToken token = default)
+    public async Task StartAsync(AppSettings settings, CancellationToken token = default, bool internalOnly = false)
     {
         await gate.WaitAsync(token);
         try
@@ -121,10 +124,14 @@ public sealed class ServerController : IDisposable
             catch (OperationCanceledException) when (!token.IsCancellationRequested) { LogLine?.Invoke("GPU 检测超时，使用服务程序默认设备。"); }
             catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
             { LogLine?.Invoke("GPU 检测失败，使用服务程序默认设备：" + ex.Message); }
-            var probe = new TcpListener(IPAddress.Any, settings.Port) { ExclusiveAddressUse = true };
-            try { probe.Start(); }
-            catch (SocketException) { throw new InvalidOperationException("端口已被占用，请选择其他端口。"); }
-            finally { probe.Stop(); }
+            int selectedPort = 0;
+            do
+            {
+                var probe = new TcpListener(internalOnly ? IPAddress.Loopback : IPAddress.Any, internalOnly ? 0 : settings.Port) { ExclusiveAddressUse = true };
+                try { probe.Start(); selectedPort = ((IPEndPoint)probe.LocalEndpoint).Port; }
+                catch (SocketException) { throw new InvalidOperationException("端口已被占用，请选择其他端口。"); }
+                finally { probe.Stop(); }
+            } while (internalOnly && selectedPort == settings.Port);
             var directory = dataDirectory;
             Directory.CreateDirectory(directory);
             var preset = Path.Combine(directory, "presets.ini");
@@ -161,7 +168,7 @@ public sealed class ServerController : IDisposable
                 RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
-            foreach (var argument in new[] { "--host", "0.0.0.0", "--port", settings.Port.ToString(), "--models-dir", modelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
+            foreach (var argument in new[] { "--host", internalOnly ? "127.0.0.1" : "0.0.0.0", "--port", selectedPort.ToString(), "--models-dir", modelsDirectory, "--models-preset", preset, "--models-max", settings.MaxLoadedModels.ToString() }) info.ArgumentList.Add(argument);
             if (gpus.Count > 0)
             {
                 info.ArgumentList.Add("--device");
@@ -204,7 +211,7 @@ public sealed class ServerController : IDisposable
                 catch { newProcess.Kill(true); await newProcess.WaitForExitAsync(CancellationToken.None); throw; }
                 process = newProcess;
                 job = newJob;
-                port = settings.Port;
+                port = selectedPort;
                 stopping = false;
                 newProcess.Exited += OnExited;
                 var sink = new ServerLogWriter(Path.Combine(directory, "logs"));
@@ -233,6 +240,8 @@ public sealed class ServerController : IDisposable
                     await Task.Delay(500, timeout.Token);
                 }
                 activeModelNames = routes.ToDictionary(p => p.ModelPath, p => p.Name, StringComparer.OrdinalIgnoreCase);
+                activeNativeNames = scanned.Zip(routes, (model, route) => (route.Name, model.NativeName))
+                    .ToDictionary(item => item.Name, item => item.NativeName, StringComparer.OrdinalIgnoreCase);
                 if (settings.IdleUnloadSeconds > 0)
                 {
                     idleMonitorCancellation = new CancellationTokenSource();
@@ -255,7 +264,7 @@ public sealed class ServerController : IDisposable
         finally { gate.Release(); }
     }
 
-    public async Task StopAsync(CancellationToken token = default)
+    public async Task StopAsync(CancellationToken token = default, bool force = false)
     {
         await gate.WaitAsync(token);
         try
@@ -269,14 +278,17 @@ public sealed class ServerController : IDisposable
             idleMonitor = null;
             try
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                using var models = await client.GetAsync($"http://127.0.0.1:{port}/models", timeout.Token);
-                using var json = JsonDocument.Parse(await models.Content.ReadAsStringAsync(timeout.Token));
-                foreach (var model in json.RootElement.GetProperty("data").EnumerateArray())
+                if (!force)
                 {
-                    var state = model.GetProperty("status").GetProperty("value").GetString();
-                    if (state is "loaded" or "loading" or "sleeping")
-                        await client.PostAsJsonAsync($"http://127.0.0.1:{port}/models/unload", new { model = model.GetProperty("id").GetString() }, timeout.Token);
+                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    using var models = await client.GetAsync($"http://127.0.0.1:{port}/models", timeout.Token);
+                    using var json = JsonDocument.Parse(await models.Content.ReadAsStringAsync(timeout.Token));
+                    foreach (var model in json.RootElement.GetProperty("data").EnumerateArray())
+                    {
+                        var state = model.GetProperty("status").GetProperty("value").GetString();
+                        if (state is "loaded" or "loading" or "sleeping")
+                            await client.PostAsJsonAsync($"http://127.0.0.1:{port}/models/unload", new { model = model.GetProperty("id").GetString() }, timeout.Token);
+                    }
                 }
             }
             catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException or KeyNotFoundException) { LogLine?.Invoke("停止时无法卸载模型：" + ex.Message); }
@@ -359,6 +371,7 @@ public sealed class ServerController : IDisposable
             try { Directory.Delete(sessionModelsDirectory); } catch (IOException) { } catch (UnauthorizedAccessException) { }
         sessionModelsDirectory = null;
         activeModelNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        activeNativeNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     }
     public void Dispose() { stopping = true; idleMonitorCancellation?.Cancel(); job?.Dispose(); _ = FinishLogAsync(); process?.Dispose(); DeleteSessionPreset(); }
 }

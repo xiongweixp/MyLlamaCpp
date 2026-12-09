@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text;
+using System.Collections.Concurrent;
 using LlamaManager.Domain;
 using LlamaManager.Interop;
 
@@ -16,6 +17,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
     private readonly HttpClient http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly object sync = new();
     private readonly HashSet<Task> requests = [];
+    private readonly ConcurrentQueue<string> recentOutput = new();
     private HttpListener? listener;
     private CancellationTokenSource? stopping;
     private Task? acceptLoop, idleLoop;
@@ -27,6 +29,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
     private long lastActivity;
     private bool hadRequest;
     public bool IsRunning => listener?.IsListening == true;
+    public int ProxyPort => settings?.FastFlowLmPort ?? 0;
     public event Action<string>? LogLine;
 
     public void UpdateModelNames(IReadOnlyDictionary<string, string> names)
@@ -34,11 +37,44 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
         lock (sync) if (settings != null) settings.FastFlowLmModelNames = new Dictionary<string, string>(names, StringComparer.OrdinalIgnoreCase);
     }
 
-    private async Task<IReadOnlyList<FastFlowLmModelMapping>> GetMappingsAsync(CancellationToken token)
+    public async Task<IReadOnlyList<FastFlowLmModelMapping>> GetMappingsAsync(CancellationToken token = default)
     {
         AppSettings snapshot;
         lock (sync) snapshot = new AppSettings { FastFlowLmExePath = settings!.FastFlowLmExePath, FastFlowLmModelsDirectory = settings.FastFlowLmModelsDirectory, FastFlowLmModelNames = new(settings.FastFlowLmModelNames ?? new(), StringComparer.OrdinalIgnoreCase) };
         return await FastFlowLmModelMappings.LoadAsync(snapshot, token);
+    }
+
+    public async Task<IReadOnlySet<string>> GetLoadedModelTagsAsync(CancellationToken token = default)
+    {
+        int port;
+        await lifecycle.WaitAsync(token);
+        try
+        {
+            if (process == null || process.HasExited) throw new InvalidOperationException("FLM 服务未运行。");
+            port = internalPort;
+        }
+        finally { lifecycle.Release(); }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var response = await http.GetAsync($"http://127.0.0.1:{port}/api/ps", timeout.Token);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+        var loaded = json.RootElement.GetProperty("models").EnumerateArray()
+            .Select(model => model.GetProperty("model").GetString())
+            .Where(name => !string.IsNullOrEmpty(name)).Select(name => name!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        using var decisionResponse = await http.GetAsync($"http://127.0.0.1:{port}/v1/systemone/models", timeout.Token);
+        if (decisionResponse.StatusCode != HttpStatusCode.NotFound)
+        {
+            decisionResponse.EnsureSuccessStatusCode();
+            using var decisions = JsonDocument.Parse(await decisionResponse.Content.ReadAsStringAsync(timeout.Token));
+            foreach (var model in decisions.RootElement.GetProperty("data").EnumerateArray())
+            {
+                var tag = model.GetProperty("id").GetString();
+                if (!string.IsNullOrWhiteSpace(tag)) loaded.Add(tag);
+            }
+        }
+        return loaded;
     }
 
     public async Task StartAsync(AppSettings configuration)
@@ -76,19 +112,29 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
         finally { lifecycle.Release(); }
     }
 
-    private async Task StartBackendAsync(CancellationToken token)
+    private async Task StartBackendAsync(CancellationToken token, string? modelTag = null, bool isDecision = false)
     {
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        internalPort = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
+        do
+        {
+            var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            internalPort = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+        } while (internalPort == settings!.Port);
         var info = new ProcessStartInfo(settings!.FastFlowLmExePath) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetDirectoryName(settings.FastFlowLmExePath)! };
-        foreach (string arg in new[] { "serve", "--host", "127.0.0.1", "--port", internalPort.ToString(), "--pmode", settings.FastFlowLmPowerMode }) info.ArgumentList.Add(arg);
+        info.ArgumentList.Add("serve");
+        if (modelTag != null)
+        {
+            if (isDecision) info.ArgumentList.Add("--decision");
+            info.ArgumentList.Add(modelTag);
+        }
+        foreach (string arg in new[] { "--host", "127.0.0.1", "--port", internalPort.ToString(), "--pmode", settings.FastFlowLmPowerMode }) info.ArgumentList.Add(arg);
         if (settings.FastFlowLmContextSize > 0) { info.ArgumentList.Add("--ctx-len"); info.ArgumentList.Add(settings.FastFlowLmContextSize.ToString()); }
         info.Environment["FLM_MODEL_PATH"] = modelRoot!;
         info.Environment["FLM_DISABLE_UPDATE_CHECK"] = "1";
         var child = new Process { StartInfo = info, EnableRaisingEvents = true };
         var childJob = new ProcessJob();
+        recentOutput.Clear();
         try
         {
             if (!child.Start()) throw new InvalidOperationException("FLM 启动失败。");
@@ -96,11 +142,11 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
             process = child; job = childJob;
             _ = ReadOutputAsync(child.StandardOutput); _ = ReadOutputAsync(child.StandardError);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            timeout.CancelAfter(TimeSpan.FromSeconds(modelTag == null ? 60 : 240));
             while (true)
             {
                 timeout.Token.ThrowIfCancellationRequested();
-                if (child.HasExited) throw new InvalidOperationException($"FLM 已退出，退出码 {child.ExitCode}。");
+                if (child.HasExited) throw BackendExited(child);
                 try
                 {
                     using var socket = new TcpClient();
@@ -109,9 +155,75 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
                 }
                 catch (SocketException) { await Task.Delay(200, timeout.Token); }
             }
+            if (modelTag != null) await WaitForModelAsync(child, internalPort, modelTag, isDecision, timeout.Token);
             LogLine?.Invoke($"FLM 已启动，内部端口 {internalPort}。");
         }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            var details = string.Join("\n", recentOutput.TakeLast(8));
+            StopBackend();
+            throw new TimeoutException((modelTag == null ? "FLM 启动超时。" : $"FLM 模型 {modelTag} 加载超时。") + (details.Length == 0 ? "" : "\n" + details));
+        }
         catch { StopBackend(); if (process != child) { childJob.Dispose(); child.Dispose(); } throw; }
+    }
+
+    private InvalidOperationException BackendExited(Process child)
+    {
+        var details = string.Join("\n", recentOutput.TakeLast(8));
+        return new InvalidOperationException($"FLM 已退出，退出码 {child.ExitCode}。" + (details.Length == 0 ? "" : "\n" + details));
+    }
+
+    private async Task WaitForModelAsync(Process child, int port, string modelTag, bool isDecision, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            if (child.HasExited) throw BackendExited(child);
+            try
+            {
+                using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                probeTimeout.CancelAfter(TimeSpan.FromSeconds(3));
+                string path = isDecision ? "/v1/systemone/models" : "/api/ps";
+                using var response = await http.GetAsync($"http://127.0.0.1:{port}{path}", probeTimeout.Token);
+                response.EnsureSuccessStatusCode();
+                using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(probeTimeout.Token));
+                var models = json.RootElement.GetProperty(isDecision ? "data" : "models");
+                if (models.EnumerateArray().Any(model => model.TryGetProperty(isDecision ? "id" : "model", out var tag) &&
+                    string.Equals(tag.GetString(), modelTag, StringComparison.OrdinalIgnoreCase))) return;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or JsonException or KeyNotFoundException || ex is OperationCanceledException && !token.IsCancellationRequested) { }
+            await Task.Delay(250, token);
+        }
+    }
+
+    public async Task LoadModelAsync(string name, CancellationToken token = default)
+    {
+        if (!IsRunning) throw new InvalidOperationException("NPU 服务未运行。");
+        var mappings = await GetMappingsAsync(token);
+        var match = mappings.FirstOrDefault(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase) || string.Equals(m.Tag, name, StringComparison.OrdinalIgnoreCase))
+            ?? throw new KeyNotFoundException("未找到 NPU 模型。");
+        await lifecycle.WaitAsync(token);
+        try
+        {
+            if (!IsRunning) throw new InvalidOperationException("NPU 服务未运行。");
+            StopBackend();
+            await StartBackendAsync(token, match.Tag, match.IsDecision);
+            lock (sync) { hadRequest = true; lastActivity = Stopwatch.GetTimestamp(); }
+        }
+        finally { lifecycle.Release(); }
+    }
+
+    public async Task UnloadModelsAsync(CancellationToken token = default)
+    {
+        await lifecycle.WaitAsync(token);
+        try
+        {
+            if (!IsRunning) return;
+            StopBackend();
+            await StartBackendAsync(token);
+            lock (sync) { hadRequest = false; lastActivity = Stopwatch.GetTimestamp(); }
+        }
+        finally { lifecycle.Release(); }
     }
 
     private static async Task CreateModelLinkAsync(string root, string target)
@@ -139,7 +251,15 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
 
     private async Task ReadOutputAsync(StreamReader reader)
     {
-        try { while (await reader.ReadLineAsync() is { } line) LogLine?.Invoke("FLM: " + line); }
+        try
+        {
+            while (await reader.ReadLineAsync() is { } line)
+            {
+                recentOutput.Enqueue(line);
+                while (recentOutput.Count > 50) recentOutput.TryDequeue(out _);
+                LogLine?.Invoke("FLM: " + line);
+            }
+        }
         catch (IOException) { } catch (ObjectDisposedException) { }
     }
 
@@ -184,7 +304,8 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
                 using var buffer = new MemoryStream();
                 await context.Request.InputStream.CopyToAsync(buffer, token);
                 var body = JsonNode.Parse(buffer.ToArray());
-                if (body is JsonObject obj && obj["model"] is JsonValue value && value.TryGetValue<string>(out var requested))
+                bool decisionRequest = context.Request.Url?.AbsolutePath is "/v1/systemone" or "/v1/decisions";
+                if (!decisionRequest && body is JsonObject obj && obj["model"] is JsonValue value && value.TryGetValue<string>(out var requested))
                 {
                     var mappings = await GetMappingsAsync(token);
                     var match = mappings.FirstOrDefault(m => string.Equals(m.Name, requested, StringComparison.OrdinalIgnoreCase)) ?? mappings.FirstOrDefault(m => string.Equals(m.Tag, requested, StringComparison.OrdinalIgnoreCase));

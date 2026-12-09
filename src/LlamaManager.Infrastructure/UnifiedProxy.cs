@@ -1,0 +1,383 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using LlamaManager.Domain;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.Extensions.Logging;
+
+namespace LlamaManager.Infrastructure;
+
+public sealed class UnifiedProxy : IAsyncDisposable
+{
+    private const int MaxRequestBytes = 64 * 1024 * 1024;
+    private readonly ServerController gpu;
+    private readonly FastFlowLmProxy npu;
+    private readonly Func<CancellationToken, Task<IReadOnlySet<string>>> getDecisionModels;
+    private readonly Uri startLuxBaseUri;
+    private readonly SemaphoreSlim switching = new(1, 1);
+    private readonly HttpClient client = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false }) { Timeout = Timeout.InfiniteTimeSpan };
+    private readonly object sync = new();
+    private readonly HashSet<Task> requests = [];
+    private CancellationTokenSource? stopping;
+    private CancellationTokenSource generation = new();
+    private HttpListener? listener;
+    private WebApplication? networkListener;
+    private int forwardingPort;
+    private Task? acceptLoop;
+    private AppSettings? settings;
+    private ModelBackend? activeBackend;
+
+    public UnifiedProxy(ServerController gpu, FastFlowLmProxy npu, Func<CancellationToken, Task<IReadOnlySet<string>>>? getDecisionModels = null, Uri? startLuxBaseUri = null)
+    {
+        this.gpu = gpu;
+        this.npu = npu;
+        this.getDecisionModels = getDecisionModels ?? (token => DecisionModelCatalog.LoadAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"), token));
+        this.startLuxBaseUri = startLuxBaseUri ?? new Uri("http://127.0.0.1:8888/");
+        if (!this.startLuxBaseUri.IsAbsoluteUri || this.startLuxBaseUri.Scheme != Uri.UriSchemeHttp || !this.startLuxBaseUri.IsLoopback)
+            throw new ArgumentException("StartLux 服务地址必须是本机 HTTP 地址。", nameof(startLuxBaseUri));
+    }
+    public bool IsRunning => listener?.IsListening == true && networkListener != null;
+    public bool LocalOnly => false;
+    public event Action<string>? LogLine;
+
+    public async Task StartAsync(AppSettings configuration)
+    {
+        if (IsRunning) throw new InvalidOperationException("统一服务已经启动。");
+        settings = configuration;
+        stopping = new CancellationTokenSource();
+        do
+        {
+            var portProbe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            portProbe.Start();
+            forwardingPort = ((IPEndPoint)portProbe.LocalEndpoint).Port;
+            portProbe.Stop();
+        } while (forwardingPort == configuration.Port);
+        listener = new HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{forwardingPort}/");
+        try
+        {
+            listener.Start();
+            acceptLoop = AcceptAsync(stopping.Token);
+            var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [], ApplicationName = typeof(UnifiedProxy).Assembly.FullName });
+            builder.Logging.ClearProviders();
+            builder.WebHost.ConfigureKestrel(options => { options.ListenAnyIP(configuration.Port); options.Limits.MaxRequestBodySize = MaxRequestBytes; });
+            networkListener = builder.Build();
+            networkListener.Run(ForwardNetworkRequestAsync);
+            await networkListener.StartAsync(stopping.Token);
+        }
+        catch
+        {
+            stopping.Cancel(); listener.Close(); listener = null;
+            if (networkListener != null) await networkListener.DisposeAsync();
+            networkListener = null; stopping.Dispose(); stopping = null; throw;
+        }
+    }
+
+    private async Task ForwardNetworkRequestAsync(HttpContext context)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stopping!.Token);
+        try
+        {
+            var path = context.Request.PathBase.ToUriComponent() + context.Request.Path.ToUriComponent() + context.Request.QueryString.ToUriComponent();
+            using var request = new HttpRequestMessage(new HttpMethod(context.Request.Method), $"http://127.0.0.1:{forwardingPort}{path}");
+            if (context.Features.Get<IHttpRequestBodyDetectionFeature>()?.CanHaveBody == true)
+                request.Content = new StreamContent(context.Request.Body);
+            foreach (var header in context.Request.Headers)
+            {
+                if (header.Key.Equals("Host", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!request.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray()))
+                    request.Content?.Headers.TryAddWithoutValidation(header.Key, header.Value.ToArray());
+            }
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token);
+            context.Response.StatusCode = (int)response.StatusCode;
+            foreach (var header in response.Headers.Concat(response.Content.Headers))
+            {
+                if (header.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
+                context.Response.Headers[header.Key] = header.Value.ToArray();
+            }
+            await using var stream = await response.Content.ReadAsStreamAsync(linked.Token);
+            byte[] chunk = new byte[81920];
+            int count;
+            while ((count = await stream.ReadAsync(chunk, linked.Token)) != 0)
+            {
+                await context.Response.Body.WriteAsync(chunk.AsMemory(0, count), linked.Token);
+                await context.Response.Body.FlushAsync(linked.Token);
+            }
+        }
+        catch (OperationCanceledException) when (linked.IsCancellationRequested) { context.Abort(); }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidOperationException)
+        {
+            LogLine?.Invoke("统一服务网络转发失败：" + ex.Message);
+            if (context.Response.HasStarted) context.Abort();
+            else { context.Response.StatusCode = 502; await context.Response.WriteAsJsonAsync(new { error = new { message = ex.Message } }); }
+        }
+    }
+
+    private async Task AcceptAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            HttpListenerContext context;
+            try { context = await listener!.GetContextAsync().WaitAsync(token); }
+            catch (Exception ex) when (ex is OperationCanceledException or HttpListenerException or ObjectDisposedException) { break; }
+            var task = HandleAsync(context, token);
+            lock (sync) requests.Add(task);
+            _ = task.ContinueWith(t => { lock (sync) requests.Remove(t); }, TaskScheduler.Default);
+        }
+    }
+
+    private async Task<JsonObject> GpuCatalogAsync(CancellationToken token)
+    {
+        if (!gpu.IsRunning) return new JsonObject { ["object"] = "list", ["data"] = new JsonArray() };
+        using var response = await client.GetAsync($"http://127.0.0.1:{gpu.BackendPort}/models", token);
+        response.EnsureSuccessStatusCode();
+        return (await JsonNode.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token))?.AsObject() ?? throw new InvalidDataException("GPU 模型列表为空。");
+    }
+
+    private async Task<(JsonObject Gpu, IReadOnlyList<FastFlowLmModelMapping> Npu)> CatalogsAsync(CancellationToken token)
+    {
+        var gpuModels = await GpuCatalogAsync(token);
+        var npuModels = npu.IsRunning ? await npu.GetMappingsAsync(token) : Array.Empty<FastFlowLmModelMapping>();
+        _ = UnifiedModelCatalog.Merge(gpuModels, npuModels);
+        return (gpuModels, npuModels);
+    }
+
+    public async Task<IReadOnlyDictionary<string, string>> GetModelStatesAsync(CancellationToken token = default)
+    {
+        await switching.WaitAsync(token);
+        try
+        {
+            var (gpuCatalog, npuModels) = await CatalogsAsync(token);
+            var loaded = npu.IsRunning ? await npu.GetLoadedModelTagsAsync(token) : null;
+            var catalog = UnifiedModelCatalog.Merge(gpuCatalog, npuModels, loaded);
+            return catalog["data"]!.AsArray().ToDictionary(
+                item => item!["id"]!.GetValue<string>(),
+                item => item!["status"]?["failed"]?.GetValue<bool>() == true ? "failed" : item!["status"]?["value"]?.GetValue<string>() ?? "unknown",
+                StringComparer.OrdinalIgnoreCase);
+        }
+        finally { switching.Release(); }
+    }
+
+    private async Task SwitchAsync(ModelBackend backend, CancellationToken token)
+    {
+        if (activeBackend == backend) return;
+        generation.Cancel(); generation.Dispose(); generation = new CancellationTokenSource();
+        activeBackend = null;
+        if (backend == ModelBackend.Gpu)
+        {
+            if (npu.IsRunning) await npu.UnloadModelsAsync(token);
+            if (!gpu.IsRunning) throw new InvalidOperationException("GPU 服务未运行。");
+        }
+        else
+        {
+            if (!npu.IsRunning) throw new InvalidOperationException("NPU 服务未运行。");
+            if (gpu.IsRunning)
+            {
+                await gpu.StopAsync(token, force: true);
+                await gpu.StartAsync(settings!, token, internalOnly: true);
+            }
+        }
+        activeBackend = backend;
+    }
+
+    public async Task ChangeModelAsync(string name, bool load, CancellationToken token = default)
+    {
+        await switching.WaitAsync(token);
+        try
+        {
+            var (gpuCatalog, npuModels) = await CatalogsAsync(token);
+            var names = gpuCatalog["data"]!.AsArray().Select(item => item!["id"]!.GetValue<string>());
+            var backend = UnifiedModelRouting.Resolve(name, load ? "/models/load" : "/models/unload", names, npuModels);
+            if (load) await SwitchAsync(backend, token);
+            if (backend == ModelBackend.Gpu) await gpu.SetModelLoadedAsync(name, load, token);
+            else
+            {
+                var mapping = npuModels.First(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, name, StringComparison.OrdinalIgnoreCase));
+                var loaded = await npu.GetLoadedModelTagsAsync(token);
+                if (load && !loaded.Contains(mapping.Tag)) await npu.LoadModelAsync(name, token);
+                else if (!load && loaded.Contains(mapping.Tag)) await npu.UnloadModelsAsync(token);
+            }
+        }
+        finally { switching.Release(); }
+    }
+
+    private async Task HandleAsync(HttpListenerContext context, CancellationToken token)
+    {
+        try
+        {
+            string path = context.Request.Url?.AbsolutePath.TrimEnd('/') ?? "";
+            if (context.Request.HttpMethod == "GET" && (path == "/models" || path == "/v1/models"))
+            {
+                await switching.WaitAsync(token);
+                try
+                {
+                    var catalogs = await CatalogsAsync(token);
+                    var loaded = npu.IsRunning ? await npu.GetLoadedModelTagsAsync(token) : null;
+                    var decisionModels = await getDecisionModels(token);
+                    await WriteJsonAsync(context, UnifiedModelCatalog.Merge(catalogs.Gpu, catalogs.Npu, loaded, decisionModels, gpu.ActiveNativeNames), token);
+                }
+                finally { switching.Release(); }
+                return;
+            }
+            if (context.Request.HttpMethod == "GET" && path == "/health")
+            {
+                await WriteJsonAsync(context, new JsonObject { ["status"] = "ok" }, token);
+                return;
+            }
+            byte[] body = [];
+            JsonObject? json = null;
+            if (context.Request.HasEntityBody)
+            {
+                if (context.Request.ContentLength64 > MaxRequestBytes) { context.Response.StatusCode = 413; return; }
+                using var buffer = new MemoryStream();
+                var chunk = new byte[81920];
+                int count;
+                while ((count = await context.Request.InputStream.ReadAsync(chunk, token)) != 0)
+                {
+                    if (buffer.Length + count > MaxRequestBytes) { context.Response.StatusCode = 413; return; }
+                    await buffer.WriteAsync(chunk.AsMemory(0, count), token);
+                }
+                body = buffer.ToArray();
+                if (context.Request.ContentType?.StartsWith("application/json", StringComparison.OrdinalIgnoreCase) == true)
+                    json = JsonNode.Parse(body)?.AsObject();
+            }
+            string? model = json?["model"]?.GetValue<string>() ?? context.Request.QueryString["model"];
+            if (context.Request.HttpMethod == "POST" && (path == "/models/load" || path == "/models/unload"))
+            {
+                if (string.IsNullOrWhiteSpace(model)) throw new InvalidDataException("请求必须指定模型名称。");
+                await ChangeModelAsync(model, path == "/models/load", token);
+                await WriteJsonAsync(context, new JsonObject { ["success"] = true }, token);
+                return;
+            }
+            CancellationTokenSource requestToken;
+            Uri targetUri;
+            var startLuxModel = path.Equals("/v1/systemone", StringComparison.OrdinalIgnoreCase)
+                ? UnifiedModelRouting.GetStartLuxModel(model, gpu.ActiveNativeNames) : null;
+            if (startLuxModel != null)
+            {
+                if (settings!.Port == startLuxBaseUri.Port) throw new InvalidOperationException("统一服务端口不能与 StartLux 端口相同。");
+                if (json != null && !string.Equals(model, startLuxModel, StringComparison.Ordinal))
+                {
+                    json["model"] = startLuxModel;
+                    body = JsonSerializer.SerializeToUtf8Bytes(json);
+                }
+                targetUri = new UriBuilder(startLuxBaseUri) { Path = context.Request.Url!.AbsolutePath, Query = context.Request.Url.Query }.Uri;
+                requestToken = CancellationTokenSource.CreateLinkedTokenSource(token);
+            }
+            else
+            {
+                await switching.WaitAsync(token);
+                try
+                {
+                    ModelBackend backend;
+                    if (context.Request.HttpMethod == "GET" && path == "/props" && string.IsNullOrWhiteSpace(model))
+                    {
+                        if (!gpu.IsRunning) throw new InvalidOperationException("llama-server 未运行。");
+                        backend = ModelBackend.Gpu;
+                        requestToken = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    }
+                    else
+                    {
+                        var (gpuCatalog, npuModels) = await CatalogsAsync(token);
+                        var names = gpuCatalog["data"]!.AsArray().Select(item => item!["id"]!.GetValue<string>()).ToArray();
+                        bool decisionRequest = context.Request.HttpMethod == "POST" && path.Equals("/v1/systemone", StringComparison.OrdinalIgnoreCase);
+                        FastFlowLmModelMapping? decision = null;
+                        if (decisionRequest)
+                        {
+                            var loadedDecisions = string.IsNullOrWhiteSpace(model) && npuModels.Count(item => item.IsDecision) > 1
+                                ? await npu.GetLoadedModelTagsAsync(token) : null;
+                            decision = UnifiedModelRouting.ResolveDecisionModel(model, npuModels, loadedDecisions);
+                        }
+                        if (json != null && !string.IsNullOrWhiteSpace(model) &&
+                            !decisionRequest &&
+                            !names.Contains(model, StringComparer.OrdinalIgnoreCase) &&
+                            !npuModels.Any(item => string.Equals(item.Name, model, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, model, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            var aliases = gpu.ActiveNativeNames.Where(item => string.Equals(item.Value, model, StringComparison.OrdinalIgnoreCase)).Select(item => item.Key).ToArray();
+                            if (aliases.Length > 1) throw new InvalidDataException("模型原始名称对应多个 GPU 模型，请使用显示名称。");
+                            if (aliases.Length == 1)
+                            {
+                                model = aliases[0];
+                                json["model"] = model;
+                                body = JsonSerializer.SerializeToUtf8Bytes(json);
+                            }
+                        }
+                        backend = decisionRequest ? ModelBackend.Npu : UnifiedModelRouting.Resolve(model, path, names, npuModels);
+                        await SwitchAsync(backend, token);
+                        if (decision != null)
+                        {
+                            var loaded = await npu.GetLoadedModelTagsAsync(token);
+                            if (!loaded.Contains(decision.Tag)) await npu.LoadModelAsync(decision.Name, token);
+                            if (json != null && !string.IsNullOrWhiteSpace(model))
+                            {
+                                json["model"] = decision.Tag;
+                                body = JsonSerializer.SerializeToUtf8Bytes(json);
+                            }
+                        }
+                        requestToken = CancellationTokenSource.CreateLinkedTokenSource(token, generation.Token);
+                    }
+                    targetUri = new Uri($"http://127.0.0.1:{(backend == ModelBackend.Gpu ? gpu.BackendPort : npu.ProxyPort)}{context.Request.RawUrl}");
+                }
+                finally { switching.Release(); }
+            }
+            using (requestToken)
+            using (var request = new HttpRequestMessage(new HttpMethod(context.Request.HttpMethod), targetUri))
+            {
+                if (context.Request.HasEntityBody) request.Content = new ByteArrayContent(body);
+                if (request.Content != null && context.Request.ContentType != null) request.Content.Headers.TryAddWithoutValidation("Content-Type", context.Request.ContentType);
+                foreach (string? header in context.Request.Headers.AllKeys)
+                    if (header != null && !header.Equals("Host", StringComparison.OrdinalIgnoreCase) && !header.Equals("Connection", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) && !header.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                        request.Headers.TryAddWithoutValidation(header, context.Request.Headers.GetValues(header) ?? []);
+                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestToken.Token);
+                context.Response.StatusCode = (int)response.StatusCode;
+                foreach (var header in response.Headers.Concat(response.Content.Headers))
+                {
+                    if (header.Key.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)) continue;
+                    try { context.Response.Headers[header.Key] = string.Join(", ", header.Value); }
+                    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { }
+                }
+                if (response.Content.Headers.ContentType != null) context.Response.ContentType = response.Content.Headers.ContentType.ToString();
+                if (response.Content.Headers.ContentLength is long length) context.Response.ContentLength64 = length; else context.Response.SendChunked = true;
+                await response.Content.CopyToAsync(context.Response.OutputStream, requestToken.Token);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or HttpRequestException or OperationCanceledException or HttpListenerException or JsonException or KeyNotFoundException)
+        {
+            LogLine?.Invoke("统一服务请求失败：" + ex.Message);
+            try
+            {
+                context.Response.StatusCode = ex is KeyNotFoundException ? 404 : ex is InvalidDataException or JsonException ? 400 : 502;
+                await WriteJsonAsync(context, new JsonObject { ["error"] = new JsonObject { ["message"] = ex.Message } }, CancellationToken.None);
+            }
+            catch (Exception writeError) when (writeError is ObjectDisposedException or IOException or InvalidOperationException or HttpListenerException) { }
+        }
+        finally { try { context.Response.Close(); } catch (ObjectDisposedException) { } }
+    }
+
+    private static async Task WriteJsonAsync(HttpListenerContext context, JsonNode json, CancellationToken token)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(json.ToJsonString());
+        context.Response.ContentType = "application/json; charset=utf-8";
+        context.Response.ContentLength64 = bytes.Length;
+        await context.Response.OutputStream.WriteAsync(bytes, token);
+    }
+
+    public async Task StopAsync()
+    {
+        stopping?.Cancel(); generation.Cancel();
+        if (networkListener != null) { await networkListener.StopAsync(); await networkListener.DisposeAsync(); networkListener = null; }
+        listener?.Close();
+        if (acceptLoop != null) await acceptLoop;
+        Task[] pending; lock (sync) pending = requests.ToArray();
+        await Task.WhenAll(pending);
+        listener = null; acceptLoop = null; stopping?.Dispose(); stopping = null;
+        generation.Dispose(); generation = new CancellationTokenSource(); activeBackend = null;
+    }
+
+    public async ValueTask DisposeAsync() { await StopAsync(); generation.Dispose(); switching.Dispose(); client.Dispose(); }
+}
