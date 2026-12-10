@@ -56,7 +56,7 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer serviceMonitorTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private bool modelActionPending;
     private bool savingModelName;
-    private readonly DispatcherTimer modelStateTimer = new() { Interval = TimeSpan.FromSeconds(5) };
+    private readonly DispatcherTimer modelStateTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private ModelEntry? selectedModel;
     private readonly ModelProfileService profileService = new(GetServerDataDirectory());
     private readonly ConcurrentQueue<(DateTimeOffset Timestamp, string Text)> pendingLogLines = new();
@@ -110,7 +110,7 @@ public sealed partial class MainWindow : Window
         };
         logTimer.Tick += (_, _) => FlushLogLines();
         logTimer.Start();
-        modelStateTimer.Tick += async (_, _) => { await RefreshModelStatesAsync(); await RefreshNpuModelStatesAsync(); };
+        modelStateTimer.Tick += async (_, _) => { UpdateRequestLoadingStates(); await RefreshModelStatesAsync(); await RefreshNpuModelStatesAsync(); };
         modelStateTimer.Start();
         serviceMonitorTimer.Tick += async (_, _) => await MonitorServiceAsync();
         serviceMonitorTimer.Start();
@@ -1010,6 +1010,17 @@ public sealed partial class MainWindow : Window
         finally { scanningModels = false; RefreshModelsButton.IsEnabled = true; GpuModelsTab.IsEnabled = true; NpuModelsTab.IsEnabled = true; }
     }
 
+    private void UpdateRequestLoadingStates()
+    {
+        if (ModelsPanel.Visibility != Visibility.Visible) return;
+        if (ModelsList.ItemsSource is System.Collections.Generic.IEnumerable<ModelEntry> gpuModels)
+            foreach (var model in gpuModels)
+                if (unifiedProxy.IsModelLoading(ModelBackend.Gpu, model.ActiveName)) model.RuntimeState = "加载中";
+        if (NpuModelsList.ItemsSource is System.Collections.Generic.IEnumerable<FastFlowLmModel> npuModels)
+            foreach (var model in npuModels)
+                if (unifiedProxy.IsModelLoading(ModelBackend.Npu, model.Path)) model.RuntimeState = "加载中";
+    }
+
     private async Task RefreshNpuModelStatesAsync()
     {
         if (pollingNpuModelStates || modelActionPending || ModelsPanel.Visibility != Visibility.Visible || NpuModelsList.ItemsSource is not System.Collections.Generic.IEnumerable<FastFlowLmModel> models) return;
@@ -1022,11 +1033,12 @@ public sealed partial class MainWindow : Window
                 return;
             }
             var mappings = await npuProxy.GetMappingsAsync();
+            if (System.Linq.Enumerable.Any(models, model => unifiedProxy.IsModelLoading(ModelBackend.Npu, model.Path))) return;
             var loaded = await npuProxy.GetLoadedModelTagsAsync();
             foreach (var model in models)
             {
                 var mapping = System.Linq.Enumerable.FirstOrDefault(mappings, item => string.Equals(item.Path, model.Path, StringComparison.OrdinalIgnoreCase));
-                model.RuntimeState = mapping == null ? "未匹配 FLM 模型" : loaded.Contains(mapping.Tag) ? "已加载" : "未加载";
+                model.RuntimeState = unifiedProxy.IsModelLoading(ModelBackend.Npu, model.Path) ? "加载中" : mapping == null ? "未匹配 FLM 模型" : loaded.Contains(mapping.Tag) ? "已加载" : "未加载";
             }
         }
         catch (Exception ex) when (ex is IOException or System.Net.Http.HttpRequestException or OperationCanceledException or System.Text.Json.JsonException or InvalidOperationException or System.Collections.Generic.KeyNotFoundException)
@@ -1120,7 +1132,7 @@ public sealed partial class MainWindow : Window
         {
             if (!serverController.IsRunning)
             {
-                foreach (var model in models) { model.IsUnloading = false; model.RuntimeState = "服务未运行"; }
+                foreach (var model in models) { model.IsUnloading = false; model.RuntimeState = unifiedProxy.IsModelLoading(ModelBackend.Gpu, model.ActiveName) ? "加载中" : "服务未运行"; }
             }
             else
             {
@@ -1128,7 +1140,7 @@ public sealed partial class MainWindow : Window
                 foreach (var model in models)
                 {
                     model.ActiveName = serverController.GetActiveModelName(model.Path, model.NativeName);
-                    model.RuntimeState = states.TryGetValue(model.ActiveName, out var state) ? state switch
+                    model.RuntimeState = unifiedProxy.IsModelLoading(ModelBackend.Gpu, model.ActiveName) ? "加载中" : states.TryGetValue(model.ActiveName, out var state) ? state switch
                     {
                         "loaded" => "已加载", "loading" => "加载中", "unloaded" => "未加载",
                         "sleeping" => "休眠中", "failed" or "error" => "加载失败", _ => "未知"

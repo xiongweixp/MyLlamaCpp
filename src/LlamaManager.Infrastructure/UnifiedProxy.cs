@@ -23,6 +23,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
     private readonly HttpClient client = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly object sync = new();
     private readonly HashSet<Task> requests = [];
+    private readonly Dictionary<(ModelBackend Backend, string Name), int> loadingModels = new();
     private CancellationTokenSource? stopping;
     private CancellationTokenSource generation = new();
     private HttpListener? listener;
@@ -44,6 +45,23 @@ public sealed class UnifiedProxy : IAsyncDisposable
     public bool IsRunning => listener?.IsListening == true && networkListener != null;
     public bool LocalOnly => false;
     public event Action<string>? LogLine;
+
+    public bool IsModelLoading(ModelBackend backend, string name)
+    {
+        lock (sync) return loadingModels.ContainsKey((backend, name.ToUpperInvariant()));
+    }
+
+    private IDisposable TrackLoading(ModelBackend backend, string name)
+    {
+        var key = (backend, name.ToUpperInvariant());
+        lock (sync) loadingModels[key] = loadingModels.GetValueOrDefault(key) + 1;
+        return new LoadingScope(() => { lock (sync) { if (--loadingModels[key] == 0) loadingModels.Remove(key); } });
+    }
+
+    private sealed class LoadingScope(Action finish) : IDisposable
+    {
+        public void Dispose() => finish();
+    }
 
     public async Task StartAsync(AppSettings configuration)
     {
@@ -193,14 +211,15 @@ public sealed class UnifiedProxy : IAsyncDisposable
             var (gpuCatalog, npuModels) = await CatalogsAsync(token);
             var names = gpuCatalog["data"]!.AsArray().Select(item => item!["id"]!.GetValue<string>());
             var backend = UnifiedModelRouting.Resolve(name, load ? "/models/load" : "/models/unload", names, npuModels);
+            var mapping = backend == ModelBackend.Npu ? npuModels.First(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, name, StringComparison.OrdinalIgnoreCase)) : null;
+            using var loading = load ? TrackLoading(backend, mapping?.Path ?? name) : null;
             if (load) await SwitchAsync(backend, token);
             if (backend == ModelBackend.Gpu) await gpu.SetModelLoadedAsync(name, load, token);
             else
             {
-                var mapping = npuModels.First(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, name, StringComparison.OrdinalIgnoreCase));
                 var loaded = await npu.GetLoadedModelTagsAsync(token);
-                if (load && !loaded.Contains(mapping.Tag)) await npu.LoadModelAsync(name, token);
-                else if (!load && loaded.Contains(mapping.Tag)) await npu.UnloadModelsAsync(token);
+                if (load && !loaded.Contains(mapping!.Tag)) await npu.LoadModelAsync(name, token);
+                else if (!load && loaded.Contains(mapping!.Tag)) await npu.UnloadModelsAsync(token);
             }
         }
         finally { switching.Release(); }
@@ -208,6 +227,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
 
     private async Task HandleAsync(HttpListenerContext context, CancellationToken token)
     {
+        IDisposable? loading = null;
         try
         {
             string path = context.Request.Url?.AbsolutePath.TrimEnd('/') ?? "";
@@ -308,6 +328,20 @@ public sealed class UnifiedProxy : IAsyncDisposable
                             }
                         }
                         backend = decisionRequest ? ModelBackend.Npu : UnifiedModelRouting.Resolve(model, path, names, npuModels);
+                        if (context.Request.HttpMethod == "POST" && (decision != null || !string.IsNullOrWhiteSpace(model)))
+                        {
+                            if (backend == ModelBackend.Npu)
+                            {
+                                var match = decision ?? npuModels.FirstOrDefault(item => string.Equals(item.Name, model, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, model, StringComparison.OrdinalIgnoreCase));
+                                if (match != null)
+                                {
+                                    var loaded = await npu.GetLoadedModelTagsAsync(token);
+                                    if (!loaded.Contains(match.Tag)) loading = TrackLoading(backend, match.Path);
+                                }
+                            }
+                            else if (gpuCatalog["data"]!.AsArray().FirstOrDefault(item => string.Equals(item?["id"]?.GetValue<string>(), model, StringComparison.OrdinalIgnoreCase)) is JsonNode entry && entry["status"]?["value"]?.GetValue<string>() != "loaded")
+                                loading = TrackLoading(backend, model!);
+                        }
                         await SwitchAsync(backend, token);
                         if (decision != null)
                         {
@@ -334,6 +368,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
                     if (header != null && !header.Equals("Host", StringComparison.OrdinalIgnoreCase) && !header.Equals("Connection", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) && !header.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
                         request.Headers.TryAddWithoutValidation(header, context.Request.Headers.GetValues(header) ?? []);
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestToken.Token);
+                loading?.Dispose(); loading = null;
                 context.Response.StatusCode = (int)response.StatusCode;
                 foreach (var header in response.Headers.Concat(response.Content.Headers))
                 {
@@ -356,7 +391,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
             }
             catch (Exception writeError) when (writeError is ObjectDisposedException or IOException or InvalidOperationException or HttpListenerException) { }
         }
-        finally { try { context.Response.Close(); } catch (ObjectDisposedException) { } }
+        finally { loading?.Dispose(); try { context.Response.Close(); } catch (ObjectDisposedException) { } }
     }
 
     private static async Task WriteJsonAsync(HttpListenerContext context, JsonNode json, CancellationToken token)

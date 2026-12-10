@@ -178,7 +178,7 @@
                             </Grid>
                             <InfoBar x:Name="NpuSettingsMessage" IsOpen="False" IsClosable="True" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
-                                <Button Content="保存 NPU 设置" Click="SaveNpuSettings_Click" />
+                                <Button Content="保存设置" Style="{StaticResource AccentButtonStyle}" Click="SaveNpuSettings_Click" />
                             </StackPanel>
                         </StackPanel>
                         <TextBlock x:Name="IntelNpuSettingsContent" Visibility="Collapsed" Text="配置将在后续版本提供。" Margin="0,16,0,0" />
