@@ -70,37 +70,6 @@ public partial class App : Application
         if (!trayReady) window.ShowTrayUnavailable();
     }
 
-    internal static async System.Threading.Tasks.Task ChangeStartluxStateIfPresentAsync(string action)
-    {
-        try
-        {
-            if (await RunWslcAsync("container", "inspect", "startlux") == 0)
-                await RunWslcAsync(action, "startlux");
-        }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or IOException)
-        {
-            System.Diagnostics.Debug.WriteLine($"Unable to {action} startlux: {ex.Message}");
-        }
-    }
-
-    private static async System.Threading.Tasks.Task<int> RunWslcAsync(params string[] arguments)
-    {
-        var info = new System.Diagnostics.ProcessStartInfo("wslc.exe")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        foreach (string argument in arguments) info.ArgumentList.Add(argument);
-        using var process = System.Diagnostics.Process.Start(info) ?? throw new InvalidOperationException("Unable to launch wslc.");
-        var output = process.StandardOutput.ReadToEndAsync();
-        var error = process.StandardError.ReadToEndAsync();
-        await process.WaitForExitAsync();
-        await System.Threading.Tasks.Task.WhenAll(output, error);
-        return process.ExitCode;
-    }
-
     private void BuildTrayMenu(MenuFlyout menu)
     {
         if (window == null) return;

@@ -44,6 +44,22 @@ public sealed class SettingsService : ISettingsService
         finally { gate.Release(); }
     }
 
+    public async Task<string> EnsureFileAsync(CancellationToken cancellationToken = default)
+    {
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            if (!File.Exists(path))
+            {
+                await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, true);
+                await JsonSerializer.SerializeAsync(stream, new AppSettings(), Options, cancellationToken);
+            }
+            return path;
+        }
+        finally { gate.Release(); }
+    }
+
     public async Task SaveAsync(AppSettings settings, CancellationToken cancellationToken = default)
     {
         await gate.WaitAsync(cancellationToken);

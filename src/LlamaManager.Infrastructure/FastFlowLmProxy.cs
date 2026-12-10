@@ -28,9 +28,27 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
     private string? modelRoot;
     private long lastActivity;
     private bool hadRequest;
+    private bool activeModelOverrides;
     public bool IsRunning => listener?.IsListening == true;
     public int ProxyPort => settings?.FastFlowLmPort ?? 0;
     public event Action<string>? LogLine;
+    public bool HasActiveModelOverrides { get { lock (sync) return activeModelOverrides; } }
+
+    public void UpdateModelSettings(string path, FastFlowLmModelSettings profile)
+    {
+        lock (sync)
+        {
+            if (settings == null) return;
+            settings.FastFlowLmModelSettings ??= new(StringComparer.OrdinalIgnoreCase);
+            settings.FastFlowLmModelSettings[path] = profile;
+        }
+    }
+
+    public bool HasModelOverrides(string path)
+    {
+        lock (sync)
+            return settings?.FastFlowLmModelSettings?.Any(pair => string.Equals(pair.Key, path, StringComparison.OrdinalIgnoreCase) && (pair.Value.ContextSize > 0 || pair.Value.PrefillChunkLength > 0)) == true;
+    }
 
     public void UpdateModelNames(IReadOnlyDictionary<string, string> names)
     {
@@ -112,7 +130,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
         finally { lifecycle.Release(); }
     }
 
-    private async Task StartBackendAsync(CancellationToken token, string? modelTag = null, bool isDecision = false)
+    private async Task StartBackendAsync(CancellationToken token, string? modelTag = null, bool isDecision = false, string? modelPath = null)
     {
         do
         {
@@ -129,7 +147,13 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
             info.ArgumentList.Add(modelTag);
         }
         foreach (string arg in new[] { "--host", "127.0.0.1", "--port", internalPort.ToString(), "--pmode", settings.FastFlowLmPowerMode }) info.ArgumentList.Add(arg);
-        if (settings.FastFlowLmContextSize > 0) { info.ArgumentList.Add("--ctx-len"); info.ArgumentList.Add(settings.FastFlowLmContextSize.ToString()); }
+        info.ArgumentList.Add("--q-len"); info.ArgumentList.Add(settings.FastFlowLmQueueLength.ToString());
+        info.ArgumentList.Add("--socket"); info.ArgumentList.Add(settings.FastFlowLmSocketCount.ToString());
+        FastFlowLmModelSettings? profile;
+        lock (sync) profile = modelPath == null ? null : settings.FastFlowLmModelSettings?.FirstOrDefault(pair => string.Equals(pair.Key, modelPath, StringComparison.OrdinalIgnoreCase)).Value;
+        int contextSize = profile?.ContextSize > 0 ? profile.ContextSize : settings.FastFlowLmContextSize;
+        if (contextSize > 0) { info.ArgumentList.Add("--ctx-len"); info.ArgumentList.Add(contextSize.ToString()); }
+        if (profile?.PrefillChunkLength > 0) { info.ArgumentList.Add("--prefill-chunk-len"); info.ArgumentList.Add(profile.PrefillChunkLength.ToString()); }
         info.Environment["FLM_MODEL_PATH"] = modelRoot!;
         info.Environment["FLM_DISABLE_UPDATE_CHECK"] = "1";
         var child = new Process { StartInfo = info, EnableRaisingEvents = true };
@@ -156,6 +180,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
                 catch (SocketException) { await Task.Delay(200, timeout.Token); }
             }
             if (modelTag != null) await WaitForModelAsync(child, internalPort, modelTag, isDecision, timeout.Token);
+            lock (sync) activeModelOverrides = profile?.ContextSize > 0 || profile?.PrefillChunkLength > 0;
             LogLine?.Invoke($"FLM 已启动，内部端口 {internalPort}。");
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
@@ -207,7 +232,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
         {
             if (!IsRunning) throw new InvalidOperationException("NPU 服务未运行。");
             StopBackend();
-            await StartBackendAsync(token, match.Tag, match.IsDecision);
+            await StartBackendAsync(token, match.Tag, match.IsDecision, match.Path);
             lock (sync) { hadRequest = true; lastActivity = Stopwatch.GetTimestamp(); }
         }
         finally { lifecycle.Release(); }
@@ -383,6 +408,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
 
     private void StopBackend()
     {
+        lock (sync) activeModelOverrides = false;
         job?.Dispose(); job = null;
         if (process != null)
         {

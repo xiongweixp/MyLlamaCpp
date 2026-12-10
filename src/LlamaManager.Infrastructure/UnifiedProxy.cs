@@ -19,6 +19,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
     private readonly FastFlowLmProxy npu;
     private readonly Func<CancellationToken, Task<IReadOnlySet<string>>> getDecisionModels;
     private readonly Uri startLuxBaseUri;
+    private readonly IStartLuxContainer? startLuxContainer;
     private readonly SemaphoreSlim switching = new(1, 1);
     private readonly HttpClient client = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly object sync = new();
@@ -33,10 +34,11 @@ public sealed class UnifiedProxy : IAsyncDisposable
     private AppSettings? settings;
     private ModelBackend? activeBackend;
 
-    public UnifiedProxy(ServerController gpu, FastFlowLmProxy npu, Func<CancellationToken, Task<IReadOnlySet<string>>>? getDecisionModels = null, Uri? startLuxBaseUri = null)
+    public UnifiedProxy(ServerController gpu, FastFlowLmProxy npu, Func<CancellationToken, Task<IReadOnlySet<string>>>? getDecisionModels = null, Uri? startLuxBaseUri = null, IStartLuxContainer? startLuxContainer = null)
     {
         this.gpu = gpu;
         this.npu = npu;
+        this.startLuxContainer = startLuxContainer;
         this.getDecisionModels = getDecisionModels ?? (token => DecisionModelCatalog.LoadAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"), token));
         this.startLuxBaseUri = startLuxBaseUri ?? new Uri("http://127.0.0.1:8888/");
         if (!this.startLuxBaseUri.IsAbsoluteUri || this.startLuxBaseUri.Scheme != Uri.UriSchemeHttp || !this.startLuxBaseUri.IsLoopback)
@@ -228,6 +230,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
     private async Task HandleAsync(HttpListenerContext context, CancellationToken token)
     {
         IDisposable? loading = null;
+        IDisposable? startLuxLease = null;
         try
         {
             string path = context.Request.Url?.AbsolutePath.TrimEnd('/') ?? "";
@@ -281,6 +284,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
             if (startLuxModel != null)
             {
                 if (settings!.Port == startLuxBaseUri.Port) throw new InvalidOperationException("统一服务端口不能与 StartLux 端口相同。");
+                if (startLuxContainer != null) startLuxLease = await startLuxContainer.AcquireAsync(token);
                 if (json != null && !string.Equals(model, startLuxModel, StringComparison.Ordinal))
                 {
                     json["model"] = startLuxModel;
@@ -343,6 +347,15 @@ public sealed class UnifiedProxy : IAsyncDisposable
                                 loading = TrackLoading(backend, model!);
                         }
                         await SwitchAsync(backend, token);
+                        if (backend == ModelBackend.Npu && decision == null && context.Request.HttpMethod == "POST" && !string.IsNullOrWhiteSpace(model))
+                        {
+                            var match = npuModels.FirstOrDefault(item => string.Equals(item.Name, model, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, model, StringComparison.OrdinalIgnoreCase));
+                            if (match != null && (npu.HasModelOverrides(match.Path) || npu.HasActiveModelOverrides))
+                            {
+                                var loaded = await npu.GetLoadedModelTagsAsync(token);
+                                if (!loaded.Contains(match.Tag)) await npu.LoadModelAsync(match.Name, token);
+                            }
+                        }
                         if (decision != null)
                         {
                             var loaded = await npu.GetLoadedModelTagsAsync(token);
@@ -379,6 +392,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
                 if (response.Content.Headers.ContentType != null) context.Response.ContentType = response.Content.Headers.ContentType.ToString();
                 if (response.Content.Headers.ContentLength is long length) context.Response.ContentLength64 = length; else context.Response.SendChunked = true;
                 await response.Content.CopyToAsync(context.Response.OutputStream, requestToken.Token);
+                if (startLuxLease != null && response.IsSuccessStatusCode) startLuxContainer?.MarkRequestCompleted();
             }
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or HttpRequestException or OperationCanceledException or HttpListenerException or JsonException or KeyNotFoundException)
@@ -391,7 +405,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
             }
             catch (Exception writeError) when (writeError is ObjectDisposedException or IOException or InvalidOperationException or HttpListenerException) { }
         }
-        finally { loading?.Dispose(); try { context.Response.Close(); } catch (ObjectDisposedException) { } }
+        finally { startLuxLease?.Dispose(); loading?.Dispose(); try { context.Response.Close(); } catch (ObjectDisposedException) { } }
     }
 
     private static async Task WriteJsonAsync(HttpListenerContext context, JsonNode json, CancellationToken token)

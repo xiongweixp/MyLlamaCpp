@@ -146,11 +146,12 @@
                     </StackPanel>
                         <StackPanel x:Name="AmdNpuSettingsContent" Visibility="Collapsed" Spacing="14" Margin="0,16,0,0">
                             <TextBlock Text="FastFlowLM" FontSize="18" FontWeight="SemiBold" />
+                            <TextBlock x:Name="FastFlowLmVersion" Text="版本：未检测" Opacity="0.7" TextWrapping="Wrap" />
                             <TextBlock Text="配置 NPU 后端；空闲时自动释放模型内存。修改设置后需重启服务。" TextWrapping="Wrap" Opacity="0.7" />
-                            <Grid ColumnDefinitions="180,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="20" RowSpacing="14">
+                            <Grid ColumnDefinitions="180,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="20" RowSpacing="14">
                                 <TextBlock Text="FastFlowLM 可执行文件" VerticalAlignment="Center" />
                                 <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                                    <TextBox x:Name="FastFlowLmPath" AutomationProperties.Name="FastFlowLM 可执行文件" PlaceholderText="flm.exe 的绝对路径" />
+                                    <TextBox x:Name="FastFlowLmPath" AutomationProperties.Name="FastFlowLM 可执行文件" PlaceholderText="flm.exe 的绝对路径" LostFocus="FastFlowLmPath_LostFocus" />
                                     <Button Grid.Column="1" Content="选择文件" Click="ChooseFastFlowLm_Click" />
                                 </Grid>
                                 <TextBlock Grid.Row="1" Text="NPU 模型库目录" VerticalAlignment="Center" />
@@ -175,6 +176,10 @@
                                     <TextBlock Text="0 关闭自动停止" FontSize="12" Opacity="0.7" />
                                 </StackPanel>
                                 <NumberBox x:Name="FastFlowLmIdleShutdown" Grid.Row="5" Grid.Column="1" AutomationProperties.Name="FLM 空闲关闭时间" Minimum="0" Maximum="86400" SpinButtonPlacementMode="Inline" />
+                                <TextBlock Grid.Row="6" Text="请求队列长度" VerticalAlignment="Center" />
+                                <NumberBox x:Name="FastFlowLmQueueLength" Grid.Row="6" Grid.Column="1" Minimum="1" Maximum="1024" SpinButtonPlacementMode="Inline" AutomationProperties.Name="请求队列长度" />
+                                <TextBlock Grid.Row="7" Text="最大连接数" VerticalAlignment="Center" />
+                                <NumberBox x:Name="FastFlowLmSocketCount" Grid.Row="7" Grid.Column="1" Minimum="1" Maximum="1024" SpinButtonPlacementMode="Inline" AutomationProperties.Name="最大连接数" />
                             </Grid>
                             <InfoBar x:Name="NpuSettingsMessage" IsOpen="False" IsClosable="True" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
@@ -191,17 +196,21 @@
                             <TextBlock Text="服务控制" FontSize="18" FontWeight="SemiBold" />
                             <TextBlock Text="使用已保存的设置启动或停止本地服务。" Opacity="0.7" TextWrapping="Wrap" />
                             <Grid ColumnDefinitions="180,*" ColumnSpacing="8">
-                                <TextBlock Text="服务端口" VerticalAlignment="Center" />
-                                <StackPanel Grid.Column="1" Spacing="4">
-                                    <NumberBox x:Name="Port" AutomationProperties.Name="统一服务端口" Minimum="1" Maximum="65535" SpinButtonPlacementMode="Inline" ValueChanged="Port_ValueChanged" IsEnabled="False" />
+                                <StackPanel Spacing="4" VerticalAlignment="Center">
+                                    <TextBlock Text="服务端口" />
                                     <TextBlock Text="停止服务后可修改端口" FontSize="12" Opacity="0.7" />
                                 </StackPanel>
+                                <NumberBox x:Name="Port" Grid.Column="1" VerticalAlignment="Center" AutomationProperties.Name="统一服务端口" Minimum="1" Maximum="65535" SpinButtonPlacementMode="Inline" ValueChanged="Port_ValueChanged" IsEnabled="False" />
                             </Grid>
                             <InfoBar x:Name="ServerMessage" IsOpen="False" IsClosable="True" />
                             <StackPanel Orientation="Horizontal" Spacing="10" HorizontalAlignment="Right">
                                 <Button x:Name="StartServerButton" Content="启动服务" Click="StartServer_Click" Style="{StaticResource AccentButtonStyle}" />
                                 <Button x:Name="StopServerButton" Content="停止服务" Click="StopServer_Click" IsEnabled="False" />
                             </StackPanel>
+                            <Grid ColumnDefinitions="180,*" ColumnSpacing="8">
+                                <TextBlock Text="StartLux 容器" VerticalAlignment="Center" />
+                                <TextBox x:Name="StartLuxStatus" Grid.Column="1" Text="未知" IsEnabled="False" AutomationProperties.Name="StartLux 容器状态" />
+                            </Grid>
                         </StackPanel>
                     </Border>
                     <Border x:Name="StartupPanel" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
@@ -308,7 +317,7 @@
                                             </Button>
                                             <ProgressRing Width="20" Height="20" IsActive="True" Visibility="{Binding IsBusy, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}}" />
                                         </Grid>
-                                        <Button Grid.Column="5" Width="40" Height="40" Padding="0" IsEnabled="False" ToolTipService.ToolTip="NPU 模型配置尚未接入" AutomationProperties.Name="NPU 模型配置尚未接入">
+                                        <Button Grid.Column="5" Width="40" Height="40" Padding="0" Click="ConfigureNpuModel_Click" Tag="{Binding}" ToolTipService.ToolTip="配置模型" AutomationProperties.Name="配置模型">
                                             <FontIcon Glyph="&#xE713;" />
                                         </Button>
                                     </Grid>
@@ -357,6 +366,7 @@
                             <StackPanel Spacing="18">
                                 <TextBlock x:Name="DrawerModelPath" TextWrapping="Wrap" Opacity="0.7" />
                                 <TextBlock x:Name="DrawerModelState" Text="服务未运行" />
+                                <StackPanel x:Name="GpuModelConfigContent" Spacing="18">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
                                     <Button x:Name="LoadModelButton" Content="加载模型" Click="LoadModel_Click" IsEnabled="False" />
                                     <Button x:Name="UnloadModelButton" Content="卸载模型" Click="UnloadModel_Click" IsEnabled="False" />
@@ -374,6 +384,13 @@
                                 <TextBlock x:Name="DsparkDetectionText" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                 <Button x:Name="ReadModelPropertiesButton" Content="读取服务实际参数" Click="ReadModelProperties_Click" IsEnabled="False" />
                                 <TextBlock x:Name="ModelPropertiesText" Text="模型加载后可读取服务报告的参数。" Opacity="0.7" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <StackPanel x:Name="NpuModelConfigContent" Spacing="18" Visibility="Collapsed">
+                                    <NumberBox x:Name="NpuModelContext" Header="上下文长度" Minimum="0" Maximum="1048576" SpinButtonPlacementMode="Inline" />
+                                    <TextBlock Text="0 继承全局上下文设置；FLM 可能调整输入值。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
+                                    <NumberBox x:Name="NpuModelPrefill" Header="预填充分块长度" Minimum="0" Maximum="1048576" SpinButtonPlacementMode="Inline" />
+                                    <TextBlock Text="0 使用 FLM 默认值；保存后重新加载模型生效。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
+                                </StackPanel>
                                 <InfoBar x:Name="ModelConfigMessage" IsOpen="False" IsClosable="True" />
                             </StackPanel>
                         </ScrollViewer>

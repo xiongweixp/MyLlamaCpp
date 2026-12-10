@@ -238,6 +238,11 @@ var gpuAliases = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase
 Check(UnifiedModelRouting.GetStartLuxModel("my-startlux", gpuAliases) == "StartLux-Decision-v1.1-4B-Instant-GGUF", "StartLux aliases must resolve to their original model name.");
 Check(UnifiedModelRouting.GetStartLuxModel("StartLux-Decision-v1.1-9B-Instant-GGUF", gpuAliases) != null, "Both StartLux models must be recognized.");
 Check(UnifiedModelRouting.GetStartLuxModel("D3-Flash-NPU2", gpuAliases) == null, "Other decision models must not route to StartLux.");
+Check(StartLuxContainer.AreModelsResident(new Dictionary<string, string> { ["my-startlux"] = "loaded" }, gpuAliases) == true, "A loaded StartLux alias must be recognized.");
+Check(StartLuxContainer.AreModelsResident(new Dictionary<string, string> { ["my-startlux"] = "unloaded" }, gpuAliases) == false, "An unloaded StartLux model must be recognized.");
+Check(StartLuxContainer.AreModelsResident(new Dictionary<string, string> { ["my-startlux"] = "unloaded", ["StartLux-Decision-v1.1-9B-Instant-GGUF"] = "loading" }, gpuAliases) == true, "A loading StartLux model must keep the container running.");
+Check(StartLuxContainer.AreModelsResident(new Dictionary<string, string> { ["my-startlux"] = "unknown" }, gpuAliases) == null, "An unknown model state must not be treated as eviction.");
+Check(StartLuxContainer.AreModelsResident(new Dictionary<string, string>(), gpuAliases) == null, "A missing model catalog must not be treated as eviction.");
 var decisionRoutes = new[] { new FastFlowLmModelMapping("D3 local", "d3:flash", "D3", true), new FastFlowLmModelMapping("D3 mini", "d3:mini", "mini", true), new FastFlowLmModelMapping("chat", "chat:1", "chat") };
 Check(UnifiedModelRouting.ResolveDecisionModel("D3 local", decisionRoutes).Tag == "d3:flash", "Decision model aliases must select the correct tag.");
 Check(UnifiedModelRouting.ResolveDecisionModel(null, decisionRoutes, new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "d3:mini" }).Tag == "d3:mini", "A loaded decision model must be selected when no model is specified.");
@@ -263,15 +268,29 @@ if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_STARTLUX") == "1")
     using var mock = new System.Net.HttpListener();
     using var fakeGpu = new ServerController();
     await using var fakeNpu = new FastFlowLmProxy();
-    await using var testFront = new UnifiedProxy(fakeGpu, fakeNpu, startLuxBaseUri: new Uri($"http://127.0.0.1:{mockPort}/"));
+    var container = new FakeStartLuxContainer();
+    await using var testFront = new UnifiedProxy(fakeGpu, fakeNpu, startLuxBaseUri: new Uri($"http://127.0.0.1:{mockPort}/"), startLuxContainer: container);
     mock.Prefixes.Add($"http://127.0.0.1:{mockPort}/");
     mock.Start();
+    using (var readinessClient = new HttpClient(new HttpClientHandler { UseProxy = false }))
+    {
+        var readyTask = StartLuxContainer.WaitUntilReadyAsync(readinessClient, new Uri($"http://127.0.0.1:{mockPort}/v1/systemone"), CancellationToken.None);
+        var firstProbe = await mock.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        firstProbe.Response.StatusCode = 503;
+        firstProbe.Response.Close();
+        var secondProbe = await mock.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Check(!readyTask.IsCompleted, "StartLux must keep waiting after a non-ready HTTP response.");
+        secondProbe.Response.StatusCode = 405;
+        secondProbe.Response.Close();
+        await readyTask.WaitAsync(TimeSpan.FromSeconds(10));
+    }
     await testFront.StartAsync(new AppSettings { Port = frontPort });
     using var mockClient = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(10) };
     foreach (var modelName in new[] { "StartLux-Decision-v1.1-4B-Instant-GGUF", "StartLux-Decision-v1.1-9B-Instant-GGUF" })
     {
         var responseTask = mockClient.PostAsJsonAsync($"http://127.0.0.1:{frontPort}/v1/systemone?source=test", new { model = modelName, payload = "keep-this" });
         var received = await mock.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Check(container.Active == 1, "StartLux must hold its container lease while forwarding.");
         using var reader = new StreamReader(received.Request.InputStream);
         var requestBody = System.Text.Json.Nodes.JsonNode.Parse(await reader.ReadToEndAsync())!;
         Check(received.Request.RawUrl == "/v1/systemone?source=test" && requestBody["model"]!.GetValue<string>() == modelName && requestBody["payload"]!.GetValue<string>() == "keep-this", "StartLux must receive the original path, model, and payload.");
@@ -284,6 +303,7 @@ if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_STARTLUX") == "1")
         received.Response.Close();
         using var forwarded = await responseTask;
         Check((int)forwarded.StatusCode == 201 && forwarded.Headers.GetValues("X-StartLux-Test").Single() == "forwarded" && (await forwarded.Content.ReadAsStringAsync()).Contains("ok"), "StartLux response must pass through unchanged.");
+        Check(container.Active == 0, "StartLux must release its container lease after the response.");
     }
     using var other = await mockClient.PostAsJsonAsync($"http://127.0.0.1:{frontPort}/v1/systemone", new { model = "D3-Flash-NPU2" });
     Check(other.StatusCode == System.Net.HttpStatusCode.NotFound, "Unavailable decision models must not route to StartLux.");
@@ -380,3 +400,18 @@ try
     Console.WriteLine("Parameter registry checks passed.");
 }
 finally { Directory.Delete(directory, recursive: true); }
+
+sealed class FakeStartLuxContainer : IStartLuxContainer
+{
+    private int active;
+    public int Active => Volatile.Read(ref active);
+    public Task<IDisposable> AcquireAsync(CancellationToken token)
+    {
+        Interlocked.Increment(ref active);
+        return Task.FromResult<IDisposable>(new Lease(this));
+    }
+    private sealed class Lease(FakeStartLuxContainer owner) : IDisposable
+    {
+        public void Dispose() => Interlocked.Decrement(ref owner.active);
+    }
+}

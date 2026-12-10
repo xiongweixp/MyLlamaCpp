@@ -25,10 +25,12 @@ public sealed partial class MainWindow : Window
     private readonly FastFlowLmModelLibrary npuModelLibrary = new();
     private readonly FastFlowLmProxy npuProxy = new();
     private readonly ServerController serverController = new(GetServerDataDirectory());
+    private readonly StartLuxContainer startLuxContainer;
     private readonly UnifiedProxy unifiedProxy;
     private bool settingsLoaded;
     private bool scanningModels;
     private int versionProbeGeneration;
+    private int flmVersionProbeGeneration;
     private int syclProbeGeneration;
     private bool savedSyclMultiGpu;
     private bool savedCudaMultiGpu;
@@ -58,6 +60,7 @@ public sealed partial class MainWindow : Window
     private bool savingModelName;
     private readonly DispatcherTimer modelStateTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private ModelEntry? selectedModel;
+    private FastFlowLmModel? selectedNpuModel;
     private readonly ModelProfileService profileService = new(GetServerDataDirectory());
     private readonly ConcurrentQueue<(DateTimeOffset Timestamp, string Text)> pendingLogLines = new();
     private readonly SolidColorBrush logTimestampBrush = new(Windows.UI.Color.FromArgb(255, 38, 135, 145));
@@ -80,8 +83,13 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        startLuxContainer = new StartLuxContainer(async token => serverController.IsRunning
+            ? StartLuxContainer.AreModelsResident(await serverController.GetModelStatesAsync(token), serverController.ActiveNativeNames)
+            : null);
         unifiedProxy = new UnifiedProxy(serverController, npuProxy, token => DecisionModelCatalog.LoadOrCreateAsync(
-            GetServerDataDirectory(), Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"), token));
+            GetServerDataDirectory(), Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"), token), startLuxContainer: startLuxContainer);
+        startLuxContainer.StateChanged += state => DispatcherQueue.TryEnqueue(() => StartLuxStatus.Text = state);
+        startLuxContainer.LogLine += line => pendingLogLines.Enqueue((DateTimeOffset.Now, line));
         unifiedProxy.LogLine += line => pendingLogLines.Enqueue((DateTimeOffset.Now, line));
         ConfigureParameterInput(ModelContext, ModelParameterRegistry.Context);
         ConfigureParameterInput(ModelGpuLayers, ModelParameterRegistry.GpuLayers);
@@ -153,7 +161,7 @@ public sealed partial class MainWindow : Window
             await unifiedProxy.StopAsync();
             await npuProxy.StopAsync();
             await serverController.StopAsync();
-            await App.ChangeStartluxStateIfPresentAsync("stop");
+            await startLuxContainer.StopAsync();
             SetServiceState("stopped", "服务已停止");
             return true;
         }
@@ -317,7 +325,7 @@ public sealed partial class MainWindow : Window
             }
             if (!string.IsNullOrWhiteSpace(settings.ServerExePath)) await serverController.StartAsync(settings, internalOnly: true);
             await unifiedProxy.StartAsync(settings);
-            if (serverController.IsRunning) await App.ChangeStartluxStateIfPresentAsync("start");
+            startLuxContainer.StartMonitoring(settings.IdleUnloadSeconds);
             if (exiting) return;
             activePort = settings.Port;
             healthFailures = 0;
@@ -327,7 +335,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await serverController.StopAsync(); await App.ChangeStartluxStateIfPresentAsync("stop"); } catch (Exception) { }
+            try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await serverController.StopAsync(); await startLuxContainer.StopAsync(); } catch (Exception) { }
             SetServiceState("failed", "服务启动失败");
             ServerMessage.Severity = InfoBarSeverity.Error;
             ServerMessage.Title = "服务启动失败";
@@ -346,7 +354,7 @@ public sealed partial class MainWindow : Window
         StartServerButton.IsEnabled = false;
         StopServerButton.IsEnabled = false;
         SetServiceState("stopping", "服务停止中");
-        try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await serverController.StopAsync(); await App.ChangeStartluxStateIfPresentAsync("stop"); SetServiceState("stopped", "服务已停止"); }
+        try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await serverController.StopAsync(); await startLuxContainer.StopAsync(); SetServiceState("stopped", "服务已停止"); }
         catch (Exception) { SetServiceState("failed", "服务停止失败"); }
         finally { StartServerButton.IsEnabled = true; }
     }
@@ -413,9 +421,12 @@ public sealed partial class MainWindow : Window
             _ = RefreshServerVersionAsync();
             ModelsPath.Text = settings.ModelsDirectory;
             FastFlowLmPath.Text = settings.FastFlowLmExePath;
+            _ = RefreshFastFlowLmVersionAsync();
             FastFlowLmModelsPath.Text = settings.FastFlowLmModelsDirectory;
             FastFlowLmContext.Value = settings.FastFlowLmContextSize;
             FastFlowLmIdleShutdown.Value = settings.FastFlowLmIdleShutdownSeconds;
+            FastFlowLmQueueLength.Value = settings.FastFlowLmQueueLength;
+            FastFlowLmSocketCount.Value = settings.FastFlowLmSocketCount;
             FastFlowLmPowerMode.SelectedIndex = settings.FastFlowLmPowerMode switch { "balanced" => 1, "powersaver" => 2, "turbo" => 3, _ => 0 };
             Port.Value = settings.Port;
             MaxModels.Value = settings.MaxLoadedModels;
@@ -644,6 +655,31 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void FastFlowLmPath_LostFocus(object sender, RoutedEventArgs e) => await RefreshFastFlowLmVersionAsync();
+
+    private async Task RefreshFastFlowLmVersionAsync()
+    {
+        int generation = ++flmVersionProbeGeneration;
+        string path = FastFlowLmPath.Text.Trim();
+        if (!Path.IsPathFullyQualified(path) || !File.Exists(path) || !string.Equals(Path.GetFileName(path), "flm.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            FastFlowLmVersion.Text = "版本：请选择有效的 flm.exe";
+            return;
+        }
+        FastFlowLmVersion.Text = "版本：检测中…";
+        try
+        {
+            var version = await ServerVersionProbe.GetVersionAsync(path);
+            if (generation == flmVersionProbeGeneration && string.Equals(path, FastFlowLmPath.Text.Trim(), StringComparison.OrdinalIgnoreCase))
+                FastFlowLmVersion.Text = "版本：" + version;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException or OperationCanceledException)
+        {
+            if (generation == flmVersionProbeGeneration && string.Equals(path, FastFlowLmPath.Text.Trim(), StringComparison.OrdinalIgnoreCase))
+                FastFlowLmVersion.Text = "版本：检测失败，请检查程序是否可运行";
+        }
+    }
+
     private void SettingsTab_Checked(object sender, RoutedEventArgs e)
     {
         if (GpuSettingsContent == null || AmdNpuSettingsContent == null || IntelNpuSettingsContent == null) return;
@@ -686,7 +722,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var path = ServerFilePicker.Pick(WindowNative.GetWindowHandle(this), "flm.exe", "选择 flm.exe");
-            if (path != null) FastFlowLmPath.Text = path;
+            if (path != null) { FastFlowLmPath.Text = path; _ = RefreshFastFlowLmVersionAsync(); }
         }
         catch (Exception ex)
         {
@@ -732,11 +768,13 @@ public sealed partial class MainWindow : Window
         }
         if (double.IsNaN(FastFlowLmContext.Value) || FastFlowLmContext.Value < 0 || FastFlowLmContext.Value > 1048576 || FastFlowLmContext.Value != Math.Truncate(FastFlowLmContext.Value) ||
             double.IsNaN(FastFlowLmIdleShutdown.Value) || FastFlowLmIdleShutdown.Value < 0 || FastFlowLmIdleShutdown.Value > 86400 || FastFlowLmIdleShutdown.Value != Math.Truncate(FastFlowLmIdleShutdown.Value) ||
+            double.IsNaN(FastFlowLmQueueLength.Value) || FastFlowLmQueueLength.Value < 1 || FastFlowLmQueueLength.Value > 1024 || FastFlowLmQueueLength.Value != Math.Truncate(FastFlowLmQueueLength.Value) ||
+            double.IsNaN(FastFlowLmSocketCount.Value) || FastFlowLmSocketCount.Value < FastFlowLmQueueLength.Value || FastFlowLmSocketCount.Value > 1024 || FastFlowLmSocketCount.Value != Math.Truncate(FastFlowLmSocketCount.Value) ||
             FastFlowLmPowerMode.SelectedItem is not ComboBoxItem { Tag: string })
         {
             NpuSettingsMessage.Severity = InfoBarSeverity.Error;
             NpuSettingsMessage.Title = "参数无效";
-            NpuSettingsMessage.Message = "请检查上下文长度、空闲关闭时间及电源模式。";
+            NpuSettingsMessage.Message = "请检查参数；最大连接数不能小于请求队列长度。";
             NpuSettingsMessage.IsOpen = true;
             return;
         }
@@ -748,6 +786,8 @@ public sealed partial class MainWindow : Window
             settings.FastFlowLmModelsDirectory = directory;
             settings.FastFlowLmContextSize = (int)FastFlowLmContext.Value;
             settings.FastFlowLmIdleShutdownSeconds = (int)FastFlowLmIdleShutdown.Value;
+            settings.FastFlowLmQueueLength = (int)FastFlowLmQueueLength.Value;
+            settings.FastFlowLmSocketCount = (int)FastFlowLmSocketCount.Value;
             settings.FastFlowLmPowerMode = (string)((ComboBoxItem)FastFlowLmPowerMode.SelectedItem).Tag;
             await settingsService.SaveAsync(settings);
             NpuSettingsMessage.Severity = InfoBarSeverity.Success;
@@ -893,8 +933,9 @@ public sealed partial class MainWindow : Window
     {
         if (GpuModelsHeader == null || NpuModelsHeader == null || ModelsList == null || NpuModelsList == null || OpenModelConfigButton == null) return;
         bool npu = ReferenceEquals(sender, NpuModelsTab);
-        GpuModelsHeader.Visibility = ModelsList.Visibility = OpenModelConfigButton.Visibility = npu ? Visibility.Collapsed : Visibility.Visible;
+        GpuModelsHeader.Visibility = ModelsList.Visibility = npu ? Visibility.Collapsed : Visibility.Visible;
         NpuModelsHeader.Visibility = NpuModelsList.Visibility = npu ? Visibility.Visible : Visibility.Collapsed;
+        ToolTipService.SetToolTip(OpenModelConfigButton, npu ? "打开应用设置文件，其中包含 NPU 模型配置" : "打开 GPU 模型配置文件");
         if (ModelsPanel.Visibility == Visibility.Visible) await RefreshModelsAsync();
     }
 
@@ -902,7 +943,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var path = await profileService.EnsureFileAsync();
+            var path = NpuModelsTab.IsChecked == true ? await settingsService.EnsureFileAsync() : await profileService.EnsureFileAsync();
             NotepadLauncher.Open(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
@@ -1045,7 +1086,11 @@ public sealed partial class MainWindow : Window
         {
             foreach (var model in models) model.RuntimeState = "状态不可用";
         }
-        finally { pollingNpuModelStates = false; }
+        finally
+        {
+            pollingNpuModelStates = false;
+            if (selectedNpuModel != null) DrawerModelState.Text = $"当前状态：{selectedNpuModel.RuntimeState}";
+        }
     }
 
     private async void ToggleNpuModel_Click(object sender, RoutedEventArgs e)
@@ -1076,11 +1121,78 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void ConfigureNpuModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: FastFlowLmModel model }) return;
+        selectedModel = null;
+        selectedNpuModel = model;
+        DrawerModelName.Text = model.Name;
+        DrawerModelPath.Text = model.Path;
+        DrawerModelState.Text = $"当前状态：{model.RuntimeState}";
+        GpuModelConfigContent.Visibility = Visibility.Collapsed;
+        NpuModelConfigContent.Visibility = Visibility.Visible;
+        ModelConfigMessage.IsOpen = false;
+        NpuModelContext.Value = 0;
+        NpuModelPrefill.Value = 0;
+        SaveModelButton.IsEnabled = false;
+        ModelDrawerOverlay.Visibility = Visibility.Visible;
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            if (!ReferenceEquals(selectedNpuModel, model)) return;
+            var profile = settings.FastFlowLmModelSettings == null ? null : System.Linq.Enumerable.FirstOrDefault(settings.FastFlowLmModelSettings, pair => string.Equals(pair.Key, model.Path, StringComparison.OrdinalIgnoreCase)).Value;
+            NpuModelContext.Value = profile?.ContextSize ?? 0;
+            NpuModelPrefill.Value = profile?.PrefillChunkLength ?? 0;
+            SaveModelButton.IsEnabled = true;
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(selectedNpuModel, model)) ShowModelConfigMessage(InfoBarSeverity.Error, "无法读取模型配置", ex.Message);
+        }
+    }
+
+    private async Task SaveNpuModelConfigAsync(FastFlowLmModel model)
+    {
+        double context = NpuModelContext.Value, prefill = NpuModelPrefill.Value;
+        if (double.IsNaN(context) || context < 0 || context > 1048576 || context != Math.Truncate(context) ||
+            double.IsNaN(prefill) || prefill < 0 || prefill > 1048576 || prefill != Math.Truncate(prefill))
+        {
+            ShowModelConfigMessage(InfoBarSeverity.Error, "参数无效", "请输入有效的整数参数。");
+            return;
+        }
+        var updated = new FastFlowLmModelSettings { ContextSize = (int)context, PrefillChunkLength = (int)prefill };
+        SaveModelButton.IsEnabled = false;
+        try
+        {
+            await settingsEditGate.WaitAsync();
+            try
+            {
+                var settings = await settingsService.LoadAsync();
+                settings.FastFlowLmModelSettings ??= new(StringComparer.OrdinalIgnoreCase);
+                var existing = System.Linq.Enumerable.FirstOrDefault(settings.FastFlowLmModelSettings.Keys, path => string.Equals(path, model.Path, StringComparison.OrdinalIgnoreCase));
+                if (existing != null) settings.FastFlowLmModelSettings.Remove(existing);
+                settings.FastFlowLmModelSettings[model.Path] = updated;
+                await settingsService.SaveAsync(settings);
+                npuProxy.UpdateModelSettings(model.Path, updated);
+            }
+            finally { settingsEditGate.Release(); }
+            if (ReferenceEquals(selectedNpuModel, model)) ShowModelConfigMessage(InfoBarSeverity.Success, "配置已保存", "重新加载模型后生效。");
+        }
+        catch (Exception ex)
+        {
+            if (ReferenceEquals(selectedNpuModel, model)) ShowModelConfigMessage(InfoBarSeverity.Error, "保存失败", ex.Message);
+        }
+        finally { if (ReferenceEquals(selectedNpuModel, model)) SaveModelButton.IsEnabled = true; }
+    }
+
     private async void ConfigureModel_Click(object sender, RoutedEventArgs e)
     {
         if (sender is Button { Tag: ModelEntry model })
         {
+            selectedNpuModel = null;
             selectedModel = model;
+            GpuModelConfigContent.Visibility = Visibility.Visible;
+            NpuModelConfigContent.Visibility = Visibility.Collapsed;
             DrawerModelName.Text = model.Name;
             DrawerModelPath.Text = model.Path;
             ModelPropertiesText.Text = "模型加载后可读取服务报告的参数。";
@@ -1254,16 +1366,19 @@ public sealed partial class MainWindow : Window
     {
         ModelDrawerOverlay.Visibility = Visibility.Collapsed;
         selectedModel = null;
+        selectedNpuModel = null;
     }
 
     private void ModelDrawerBackdrop_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e)
     {
         ModelDrawerOverlay.Visibility = Visibility.Collapsed;
         selectedModel = null;
+        selectedNpuModel = null;
     }
 
     private async void SaveModelConfig_Click(object sender, RoutedEventArgs e)
     {
+        if (selectedNpuModel is { } npuModel) { await SaveNpuModelConfigAsync(npuModel); return; }
         var model = selectedModel;
         if (model == null) return;
         ModelProfile profile;
@@ -1535,6 +1650,7 @@ public sealed partial class MainWindow : Window
 
         ModelDrawerOverlay.Visibility = Visibility.Collapsed;
         selectedModel = null;
+        selectedNpuModel = null;
 
         SettingsPanel.Visibility = item.Tag?.ToString() == "settings" ? Visibility.Visible : Visibility.Collapsed;
         ServerControlPanel.Visibility = SettingsPanel.Visibility;
@@ -1560,7 +1676,7 @@ public sealed partial class MainWindow : Window
         {
             "models" => ("模型配置", "管理本地 GGUF 模型及其运行参数。"),
             "logs" => ("日志", "查看服务运行日志和诊断信息。"),
-            _ => ("设置", "配置 llama-server、模型目录及服务运行方式。")
+            _ => ("设置", "配置模型引擎、模型目录及服务运行方式。")
         };
     }
 }

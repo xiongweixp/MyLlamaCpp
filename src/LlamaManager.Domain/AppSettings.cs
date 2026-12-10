@@ -11,6 +11,9 @@ public sealed class AppSettings
     public int FastFlowLmContextSize { get; set; }
     public string FastFlowLmPowerMode { get; set; } = "performance";
     public int FastFlowLmIdleShutdownSeconds { get; set; } = 360;
+    public int FastFlowLmQueueLength { get; set; } = 10;
+    public int FastFlowLmSocketCount { get; set; } = 10;
+    public Dictionary<string, FastFlowLmModelSettings> FastFlowLmModelSettings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> FastFlowLmModelNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public int Port { get; set; } = 9931;
     public int MaxLoadedModels { get; set; } = 2;
@@ -24,4 +27,10 @@ public sealed class AppSettings
     public string CudaMultiGpuServerPath { get; set; } = "";
     public bool MinimizeToTray { get; set; } = true;
     public bool StartServerWithApp { get; set; }
+}
+
+public sealed class FastFlowLmModelSettings
+{
+    public int ContextSize { get; set; }
+    public int PrefillChunkLength { get; set; }
 }
