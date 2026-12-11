@@ -22,7 +22,7 @@ public partial class App : Application
     private bool quitting;
     private string trayState = "stopped";
     private int trayMenuGeneration;
-    private readonly System.Collections.Generic.Dictionary<string, string> trayModels = new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Collections.Generic.Dictionary<string, (string State, bool IsNpu)> trayModels = new(StringComparer.OrdinalIgnoreCase);
     private bool refreshingTrayModels;
     private bool trayModelsAvailable;
 
@@ -77,7 +77,7 @@ public partial class App : Application
         menu.Items.Clear();
         menu.Items.Add(new MenuFlyoutItem { Text = "服务状态：" + currentWindow.TrayServiceStatus, IsEnabled = false });
         menu.Items.Add(new MenuFlyoutItem { Text = "端口：" + currentWindow.TrayPort, IsEnabled = false });
-        string modelCount = trayModelsAvailable ? trayModels.Values.Count(s => s is "loaded" or "sleeping").ToString() : "--";
+        string modelCount = trayModelsAvailable ? trayModels.Values.Count(s => s.State is "loaded" or "sleeping").ToString() : "--";
         menu.Items.Add(new MenuFlyoutItem { Text = "已加载模型：" + modelCount, IsEnabled = false });
         menu.Items.Add(new MenuFlyoutSeparator());
         var start = new MenuFlyoutItem { Text = "启动服务", IsEnabled = currentWindow.CanStartFromTray,
@@ -103,18 +103,41 @@ public partial class App : Application
         menu.Items.Add(new MenuFlyoutItem { Text = "显示窗口", Command = new RelayCommand(RestoreWindow) });
         menu.Items.Add(new MenuFlyoutItem { Text = "退出", Command = new RelayCommand(() => _ = QuitAsync()) });
 
-        if (!currentWindow.CanControlModelsFromTray) return;
-        foreach (var (name, state) in trayModels)
+        if (!currentWindow.TrayModelsAccessible) return;
+        foreach (bool isNpu in new[] { false, true })
         {
-            bool canLoad = state is "unloaded" or "failed" or "error";
-            bool canUnload = state is "loaded" or "loading" or "sleeping";
-            if (!canLoad && !canUnload) continue;
-            var item = new MenuFlyoutItem { Text = name,
-                Command = new RelayCommand(async () => { await currentWindow.ChangeTrayModelAsync(name, canLoad); await RefreshTrayModelsAsync(); }) };
-            (canLoad ? load : unload).Items.Add(item);
+            load.Items.Add(new MenuFlyoutItem { Text = isNpu ? "NPU 模型" : "GPU 模型", IsEnabled = false });
+            foreach (var (name, model) in trayModels.Where(entry => entry.Value.IsNpu == isNpu))
+            {
+                bool canLoad = model.State is "unloaded" or "failed" or "error";
+                bool isLoaded = model.State is "loaded" or "sleeping";
+                bool isLoading = model.State == "loading";
+                bool canUnload = isLoaded || isLoading;
+                if (isLoading)
+                    load.Items.Add(new MenuFlyoutItem { Text = name, IsEnabled = false,
+                        Icon = new SymbolIcon(Symbol.Clock) });
+                if (canLoad || isLoaded)
+                    load.Items.Add(new ToggleMenuFlyoutItem { Text = name, IsChecked = isLoaded, IsEnabled = canLoad && currentWindow.CanControlModelsFromTray,
+                        Command = new RelayCommand(async () => await ChangeTrayModelAsync(name, true)) });
+                if (canUnload)
+                    unload.Items.Add(new MenuFlyoutItem { Text = name, IsEnabled = currentWindow.CanControlModelsFromTray,
+                        Command = new RelayCommand(async () => await ChangeTrayModelAsync(name, false)) });
+            }
         }
-        load.IsEnabled = load.Items.Count > 0;
+        load.IsEnabled = load.Items.Count > 2;
         unload.IsEnabled = unload.Items.Count > 0;
+    }
+
+    private async System.Threading.Tasks.Task ChangeTrayModelAsync(string name, bool load)
+    {
+        if (window?.CanControlModelsFromTray != true) return;
+        if (load && trayModels.TryGetValue(name, out var model))
+        {
+            trayModels[name] = ("loading", model.IsNpu);
+            if (trayMenu != null) BuildTrayMenu(trayMenu);
+        }
+        await window.ChangeTrayModelAsync(name, load);
+        await RefreshTrayModelsAsync();
     }
 
     private static string? GetLanAddress()
@@ -220,7 +243,7 @@ public partial class App : Application
     private void UpdateTray(string state, string text)
     {
         if (tray == null) return;
-        if (window?.CanControlModelsFromTray == true) _ = RefreshTrayModelsAsync();
+        if (window?.TrayModelsAccessible == true) _ = RefreshTrayModelsAsync();
         else { trayMenuGeneration++; trayModels.Clear(); trayModelsAvailable = false; }
         if (trayMenu != null) BuildTrayMenu(trayMenu);
         try

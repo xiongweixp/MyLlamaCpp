@@ -379,10 +379,11 @@ public sealed partial class MainWindow : Window
     public bool CanStartFromTray => !exiting && (serviceState is "stopped" or "failed") && !serverController.IsRunning;
     public bool IsLlamaBackendRunning => serverController.IsRunning;
     public bool CanStopFromTray => !exiting && (serviceState is "running" or "unresponsive" or "failed") && (serverController.IsRunning || unifiedProxy.IsRunning || npuProxy.IsRunning);
-    public bool CanControlModelsFromTray => !exiting && serviceState == "running" && unifiedProxy.IsRunning && !modelActionPending;
+    public bool TrayModelsAccessible => !exiting && serviceState == "running" && unifiedProxy.IsRunning;
+    public bool CanControlModelsFromTray => TrayModelsAccessible && !modelActionPending;
     public Task StartFromTrayAsync() => StartServerAsync();
     public Task StopFromTrayAsync() => StopServerAsync();
-    public Task<System.Collections.Generic.IReadOnlyDictionary<string, string>> GetTrayModelsAsync() => unifiedProxy.GetModelStatesAsync();
+    public Task<System.Collections.Generic.IReadOnlyDictionary<string, (string State, bool IsNpu)>> GetTrayModelsAsync() => unifiedProxy.GetTrayModelStatesAsync();
 
     public async Task ChangeTrayModelAsync(string name, bool load)
     {

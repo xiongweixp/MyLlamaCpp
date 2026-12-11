@@ -183,6 +183,24 @@ public sealed class UnifiedProxy : IAsyncDisposable
         finally { switching.Release(); }
     }
 
+    public async Task<IReadOnlyDictionary<string, (string State, bool IsNpu)>> GetTrayModelStatesAsync(CancellationToken token = default)
+    {
+        await switching.WaitAsync(token);
+        try
+        {
+            var (gpuCatalog, npuModels) = await CatalogsAsync(token);
+            var loaded = npu.IsRunning ? await npu.GetLoadedModelTagsAsync(token) : null;
+            var npuNames = npuModels.Select(model => model.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var catalog = UnifiedModelCatalog.Merge(gpuCatalog, npuModels, loaded);
+            return catalog["data"]!.AsArray().ToDictionary(
+                item => item!["id"]!.GetValue<string>(),
+                item => (item!["status"]?["failed"]?.GetValue<bool>() == true ? "failed" : item!["status"]?["value"]?.GetValue<string>() ?? "unknown",
+                    npuNames.Contains(item!["id"]!.GetValue<string>())),
+                StringComparer.OrdinalIgnoreCase);
+        }
+        finally { switching.Release(); }
+    }
+
     private async Task SwitchAsync(ModelBackend backend, CancellationToken token)
     {
         if (activeBackend == backend) return;
