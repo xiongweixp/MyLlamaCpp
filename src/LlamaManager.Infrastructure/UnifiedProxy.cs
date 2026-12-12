@@ -199,14 +199,14 @@ public sealed class UnifiedProxy : IAsyncDisposable
         await switching.WaitAsync(token);
         try
         {
-            var (gpuCatalog, npuModels) = await CatalogsAsync(token);
+            var (gpuCatalog, npuModels, intelModels) = await CatalogsAsync(token);
             var loaded = npu.IsRunning ? await npu.GetLoadedModelTagsAsync(token) : null;
             var npuNames = npuModels.Select(model => model.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var catalog = UnifiedModelCatalog.Merge(gpuCatalog, npuModels, loaded);
+            var catalog = UnifiedModelCatalog.Merge(gpuCatalog, npuModels, loaded, intelResponse: intelModels);
             return catalog["data"]!.AsArray().ToDictionary(
                 item => item!["id"]!.GetValue<string>(),
                 item => (item!["status"]?["failed"]?.GetValue<bool>() == true ? "failed" : item!["status"]?["value"]?.GetValue<string>() ?? "unknown",
-                    npuNames.Contains(item!["id"]!.GetValue<string>())),
+                    npuNames.Contains(item!["id"]!.GetValue<string>()) || item!["id"]!.GetValue<string>().StartsWith("intel-npu/", StringComparison.OrdinalIgnoreCase)),
                 StringComparer.OrdinalIgnoreCase);
         }
         finally { switching.Release(); }
