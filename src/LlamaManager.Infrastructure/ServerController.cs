@@ -140,6 +140,8 @@ public sealed class ServerController : IDisposable
             var scanned = await new ModelLibraryService().ScanAsync(settings.ModelsDirectory, token);
             var profileByPath = profiles.ToDictionary(p => p.ModelPath, StringComparer.OrdinalIgnoreCase);
             var routes = scanned.Select(m => profileByPath.TryGetValue(m.Path, out var profile) ? profile : new ModelProfile { ModelPath = m.Path, Name = m.NativeName }).ToArray();
+            // Keep saved configurations for other directories, but do not add them to this server's preset.
+            profiles = scanned.Where(m => profileByPath.ContainsKey(m.Path)).Select(m => profileByPath[m.Path]).ToArray();
             if (routes.GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1))
                 throw new InvalidOperationException("模型名称重复，请在模型列表中修改冲突名称。");
             bool renamed = scanned.Any(m => profileByPath.TryGetValue(m.Path, out var p) && !string.Equals(p.Name, m.NativeName, StringComparison.Ordinal));
