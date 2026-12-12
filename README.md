@@ -39,6 +39,12 @@ dotnet build llamapanel/llamapanel.csproj -c Debug -p:Platform=x64
 
 ## NPU 推理
 
+Intel NPU 使用包含 OpenVINO 后端的 `llama-server.exe`，并需要 Intel NPU 驱动。在设置页的“NPU (Intel)”中选择程序和 GGUF 模型目录，检测通过后保存并启动服务。程序和模型目录与 GPU 配置独立，服务端口使用统一接口的端口。选择程序时会检测 OpenVINO 设备；即使当前未检测到 NPU，也可以保存配置，但启动时必须能找到 NPU。
+
+统一接口的 `/v1/models` 将 Intel NPU 模型列为 `intel-npu/<模型名>`，调用和加载时使用完整名称，例如 `intel-npu/my-model`。GPU、AMD NPU 和 Intel NPU 共用统一接口；切换后端会释放之前后端的模型。NPU 首次加载可能需要编译模型，耗时取决于模型和驱动。
+
+### AMD NPU
+
 MyLlamaCPP 可通过 FastFlowLM 使用兼容的 NPU 运行本地模型。请先安装 FastFlowLM 并准备兼容的模型和硬件，然后：
 
 1. 在设置中选择 `flm.exe` 和 FastFlowLM 模型目录。

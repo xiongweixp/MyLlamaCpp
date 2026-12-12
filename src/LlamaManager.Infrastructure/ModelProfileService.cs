@@ -37,15 +37,50 @@ public sealed class ModelProfileService(string directory)
     {
         if (!File.Exists(path)) return [];
         await using var stream = File.OpenRead(path);
+        if (stream.Length == 0) return [];
         return await JsonSerializer.DeserializeAsync<List<ModelProfile>>(stream, Options, token)
             ?? throw new InvalidDataException("模型配置文件为空。");
+    }
+
+    public async Task<IReadOnlyList<ModelProfile>> RefreshAsync(IEnumerable<ModelEntry> models, CancellationToken token = default)
+    {
+        await Gate.WaitAsync(token);
+        try
+        {
+            bool needsWrite = !File.Exists(path) || new FileInfo(path).Length == 0;
+            var profiles = await LoadCoreAsync(token);
+            foreach (var model in models)
+            {
+                if (profiles.Any(p => string.Equals(p.ModelPath, model.Path, StringComparison.OrdinalIgnoreCase)) ||
+                    profiles.Any(p => string.Equals(p.Name, model.NativeName, StringComparison.OrdinalIgnoreCase))) continue;
+                var profile = new ModelProfile { ModelPath = model.Path, Name = model.NativeName };
+                Validate(profile);
+                profiles.Add(profile);
+                needsWrite = true;
+            }
+            if (needsWrite) await WriteCoreAsync(profiles, token);
+            return profiles;
+        }
+        finally { Gate.Release(); }
+    }
+
+    private async Task WriteCoreAsync(List<ModelProfile> profiles, CancellationToken token)
+    {
+        Directory.CreateDirectory(directory);
+        string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
+                await JsonSerializer.SerializeAsync(stream, profiles, Options, token);
+            if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
     }
 
     public async Task SaveAsync(ModelProfile profile, CancellationToken token = default)
     {
         Validate(profile);
         await Gate.WaitAsync(token);
-        string? temp = null;
         try
         {
             var profiles = await LoadCoreAsync(token);
@@ -54,14 +89,9 @@ public sealed class ModelProfileService(string directory)
             profile.Device = profiles.FirstOrDefault(p => string.Equals(p.ModelPath, profile.ModelPath, StringComparison.OrdinalIgnoreCase))?.Device;
             profiles.RemoveAll(p => string.Equals(p.ModelPath, profile.ModelPath, StringComparison.OrdinalIgnoreCase));
             profiles.Add(profile);
-            Directory.CreateDirectory(directory);
-            temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            await using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, true))
-                await JsonSerializer.SerializeAsync(stream, profiles, Options, token);
-            if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
-            temp = null;
+            await WriteCoreAsync(profiles, token);
         }
-        finally { if (temp != null && File.Exists(temp)) File.Delete(temp); Gate.Release(); }
+        finally { Gate.Release(); }
     }
 
     public static string RenderPreset(IEnumerable<ModelProfile> profiles, AppSettings settings)

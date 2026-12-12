@@ -5,7 +5,7 @@ namespace LlamaManager.Infrastructure;
 public static class UnifiedModelCatalog
 {
     public static JsonObject Merge(JsonObject gpuResponse, IEnumerable<FastFlowLmModelMapping> npuModels, IReadOnlySet<string>? loadedNpuTags = null,
-        IReadOnlySet<string>? decisionModels = null, IReadOnlyDictionary<string, string>? gpuNativeNames = null)
+        IReadOnlySet<string>? decisionModels = null, IReadOnlyDictionary<string, string>? gpuNativeNames = null, JsonObject? intelResponse = null)
     {
         if (gpuResponse["data"] is not JsonArray)
             throw new InvalidDataException("GPU 模型列表格式无效。");
@@ -23,6 +23,22 @@ public static class UnifiedModelCatalog
             model["type"] = GetModelType(nativeName, decisionModels, existingType);
         }
 
+        if (intelResponse != null)
+        {
+            if (intelResponse["data"] is not JsonArray intelEntries) throw new InvalidDataException("Intel NPU 模型列表格式无效。");
+            foreach (var entry in intelEntries)
+            {
+                if (entry is not JsonObject model || model["id"]?.GetValue<string>() is not string id || string.IsNullOrWhiteSpace(id))
+                    throw new InvalidDataException("Intel NPU 模型列表包含无效名称。");
+                var copy = (JsonObject)model.DeepClone();
+                var name = "intel-npu/" + id;
+                if (!names.Add(name)) throw new InvalidDataException("模型名称重复：" + name);
+                copy["id"] = name;
+                copy["owned_by"] = "intel-npu";
+                copy["type"] = GetModelType(id, decisionModels);
+                entries.Add(copy);
+            }
+        }
         foreach (var model in npuModels)
         {
             if (string.IsNullOrWhiteSpace(model.Name) || names.Contains(model.Tag) || !names.Add(model.Name))

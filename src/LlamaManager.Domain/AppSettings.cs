@@ -5,6 +5,13 @@ public sealed class AppSettings
     public int SchemaVersion { get; set; } = 1;
     public string ServerExePath { get; set; } = "";
     public string ModelsDirectory { get; set; } = "";
+    public string IntelNpuServerExePath { get; set; } = "";
+    public string IntelNpuModelsDirectory { get; set; } = "";
+    public int IntelNpuMaxLoadedModels { get; set; } = 2;
+    public int IntelNpuIdleSleepSeconds { get; set; } = 180;
+    public int IntelNpuIdleUnloadSeconds { get; set; } = 360;
+    public int IntelNpuContextSize { get; set; }
+    public int? IntelNpuLayers { get; set; }
     public string FastFlowLmExePath { get; set; } = "";
     public string FastFlowLmModelsDirectory { get; set; } = "";
     public int FastFlowLmPort { get; set; } = 52625;
@@ -27,6 +34,18 @@ public sealed class AppSettings
     public string CudaMultiGpuServerPath { get; set; } = "";
     public bool MinimizeToTray { get; set; } = true;
     public bool StartServerWithApp { get; set; }
+
+    public AppSettings ForIntelNpu() => new()
+    {
+        ServerExePath = IntelNpuServerExePath,
+        ModelsDirectory = IntelNpuModelsDirectory,
+        Port = Port,
+        MaxLoadedModels = IntelNpuMaxLoadedModels,
+        IdleSleepSeconds = IntelNpuIdleSleepSeconds,
+        IdleUnloadSeconds = IntelNpuIdleUnloadSeconds,
+        ContextSize = IntelNpuContextSize,
+        GpuLayers = IntelNpuLayers
+    };
 }
 
 public sealed class FastFlowLmModelSettings

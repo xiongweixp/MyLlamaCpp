@@ -18,9 +18,12 @@ public static class ServerDeviceProbe
     public static string? OpenVinoDevice(Device device)
     {
         if (!device.Name.StartsWith("OPENVINO", StringComparison.OrdinalIgnoreCase)) return null;
-        var match = Regex.Match(device.Description, @"\bGGML_OPENVINO_DEVICE=(GPU(?:\.\d+)?)(?:\s|$)", RegexOptions.IgnoreCase);
+        var match = Regex.Match(device.Description, @"\bGGML_OPENVINO_DEVICE=(GPU(?:\.\d+)?|NPU)(?:\s|$)", RegexOptions.IgnoreCase);
         return match.Success ? match.Groups[1].Value : null;
     }
+
+    public static Device? SelectIntelNpu(IReadOnlyList<Device> available) =>
+        available.FirstOrDefault(device => string.Equals(OpenVinoDevice(device), "NPU", StringComparison.OrdinalIgnoreCase));
 
     public static async Task<IReadOnlyList<Device>> ListAsync(string path, CancellationToken cancellationToken = default)
     {

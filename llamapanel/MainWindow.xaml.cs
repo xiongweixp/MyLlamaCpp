@@ -25,12 +25,14 @@ public sealed partial class MainWindow : Window
     private readonly FastFlowLmModelLibrary npuModelLibrary = new();
     private readonly FastFlowLmProxy npuProxy = new();
     private readonly ServerController serverController = new(GetServerDataDirectory());
+    private readonly ServerController intelNpuController = new(Path.Combine(GetServerDataDirectory(), "intel-npu"));
     private readonly StartLuxContainer startLuxContainer;
     private readonly UnifiedProxy unifiedProxy;
     private bool settingsLoaded;
     private bool scanningModels;
     private int versionProbeGeneration;
     private int flmVersionProbeGeneration;
+    private int intelNpuProbeGeneration;
     private int syclProbeGeneration;
     private bool savedSyclMultiGpu;
     private bool savedCudaMultiGpu;
@@ -87,7 +89,7 @@ public sealed partial class MainWindow : Window
             ? StartLuxContainer.AreModelsResident(await serverController.GetModelStatesAsync(token), serverController.ActiveNativeNames)
             : null);
         unifiedProxy = new UnifiedProxy(serverController, npuProxy, token => DecisionModelCatalog.LoadOrCreateAsync(
-            GetServerDataDirectory(), Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"), token), startLuxContainer: startLuxContainer);
+            GetServerDataDirectory(), Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"), token), startLuxContainer: startLuxContainer, intelNpu: intelNpuController);
         startLuxContainer.StateChanged += state => DispatcherQueue.TryEnqueue(() => StartLuxStatus.Text = state);
         startLuxContainer.LogLine += line => pendingLogLines.Enqueue((DateTimeOffset.Now, line));
         unifiedProxy.LogLine += line => pendingLogLines.Enqueue((DateTimeOffset.Now, line));
@@ -109,7 +111,18 @@ public sealed partial class MainWindow : Window
             if (trayAvailable && closeToTray) AppWindow.Hide();
             else _ = ((App)Application.Current).ExitFromWindowAsync();
         };
-        Closed += (_, _) => serverController.Dispose();
+        Closed += (_, _) => { serverController.Dispose(); intelNpuController.Dispose(); };
+        intelNpuController.LogLine += line => pendingLogLines.Enqueue((DateTimeOffset.Now, "[Intel NPU] " + line));
+        intelNpuController.UnexpectedExit += () => DispatcherQueue.TryEnqueue(() =>
+        {
+            SetServiceState("failed", "Intel NPU 服务异常退出");
+            StartServerButton.IsEnabled = true;
+            StopServerButton.IsEnabled = unifiedProxy.IsRunning;
+            ServerMessage.Severity = InfoBarSeverity.Error;
+            ServerMessage.Title = "Intel NPU 服务异常退出";
+            ServerMessage.Message = "请检查 Intel NPU 服务日志。";
+            ServerMessage.IsOpen = true;
+        });
         npuProxy.LogLine += line => pendingLogLines.Enqueue((DateTimeOffset.Now, line));
         serverController.LogLine += line =>
         {
@@ -160,6 +173,7 @@ public sealed partial class MainWindow : Window
             SetServiceState("stopping", "服务停止中");
             await unifiedProxy.StopAsync();
             await npuProxy.StopAsync();
+            await intelNpuController.StopAsync();
             await serverController.StopAsync();
             await startLuxContainer.StopAsync();
             SetServiceState("stopped", "服务已停止");
@@ -188,7 +202,7 @@ public sealed partial class MainWindow : Window
     private void UpdatePortEnabled()
     {
         Port.IsEnabled = settingsLoaded && !exiting && (serviceState is "stopped" or "failed") &&
-            !unifiedProxy.IsRunning && !serverController.IsRunning && !npuProxy.IsRunning;
+            !unifiedProxy.IsRunning && !serverController.IsRunning && !npuProxy.IsRunning && !intelNpuController.IsRunning;
     }
 
     private async Task MonitorServiceAsync()
@@ -201,7 +215,8 @@ public sealed partial class MainWindow : Window
             try
             {
                 if (serverController.IsRunning) await serverController.CheckHealthAsync();
-                else if (!npuProxy.IsRunning) throw new InvalidOperationException("没有正在运行的后端。");
+                if (intelNpuController.IsRunning) await intelNpuController.CheckHealthAsync();
+                if (!serverController.IsRunning && !intelNpuController.IsRunning && !npuProxy.IsRunning) throw new InvalidOperationException("没有正在运行的后端。");
                 if (version != serviceStateVersion) return;
                 healthFailures = 0;
             }
@@ -305,12 +320,14 @@ public sealed partial class MainWindow : Window
             if (double.IsNaN(Port.Value) || Port.Value != settings.Port)
                 throw new InvalidOperationException("服务端口无效或未能保存，请检查后重试。");
             if (exiting) return;
-            if (unifiedProxy.IsRunning) { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); }
+            if (unifiedProxy.IsRunning) { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await intelNpuController.StopAsync(); await serverController.StopAsync(); }
             if (string.IsNullOrWhiteSpace(settings.ServerExePath) != string.IsNullOrWhiteSpace(settings.ModelsDirectory))
                 throw new InvalidOperationException("请同时设置 llama-server 程序和 GPU 模型目录。");
             if (string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) != string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory))
                 throw new InvalidOperationException("请同时设置 FLM 程序和 NPU 模型目录。");
-            if (string.IsNullOrWhiteSpace(settings.ServerExePath) && string.IsNullOrWhiteSpace(settings.FastFlowLmExePath))
+            if (string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath) != string.IsNullOrWhiteSpace(settings.IntelNpuModelsDirectory))
+                throw new InvalidOperationException("请同时设置 Intel NPU 的 llama-server 和模型目录。");
+            if (string.IsNullOrWhiteSpace(settings.ServerExePath) && string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath))
                 throw new InvalidOperationException("请至少配置一个推理引擎。");
             if (!string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && !string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory))
             {
@@ -324,6 +341,7 @@ public sealed partial class MainWindow : Window
                 await npuProxy.StartAsync(settings);
             }
             if (!string.IsNullOrWhiteSpace(settings.ServerExePath)) await serverController.StartAsync(settings, internalOnly: true);
+            if (!string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath)) await intelNpuController.StartAsync(settings.ForIntelNpu(), internalOnly: true, intelNpu: true);
             await unifiedProxy.StartAsync(settings);
             startLuxContainer.StartMonitoring(settings.IdleUnloadSeconds);
             if (exiting) return;
@@ -335,7 +353,7 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await serverController.StopAsync(); await startLuxContainer.StopAsync(); } catch (Exception) { }
+            try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await intelNpuController.StopAsync(); await serverController.StopAsync(); await startLuxContainer.StopAsync(); } catch (Exception) { }
             SetServiceState("failed", "服务启动失败");
             ServerMessage.Severity = InfoBarSeverity.Error;
             ServerMessage.Title = "服务启动失败";
@@ -350,11 +368,11 @@ public sealed partial class MainWindow : Window
 
     private async Task StopServerAsync()
     {
-        if (exiting || serviceState is not ("running" or "unresponsive" or "failed") || (!serverController.IsRunning && !unifiedProxy.IsRunning && !npuProxy.IsRunning)) return;
+        if (exiting || serviceState is not ("running" or "unresponsive" or "failed") || (!serverController.IsRunning && !unifiedProxy.IsRunning && !npuProxy.IsRunning && !intelNpuController.IsRunning)) return;
         StartServerButton.IsEnabled = false;
         StopServerButton.IsEnabled = false;
         SetServiceState("stopping", "服务停止中");
-        try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await serverController.StopAsync(); await startLuxContainer.StopAsync(); SetServiceState("stopped", "服务已停止"); }
+        try { await unifiedProxy.StopAsync(); await npuProxy.StopAsync(); await intelNpuController.StopAsync(); await serverController.StopAsync(); await startLuxContainer.StopAsync(); SetServiceState("stopped", "服务已停止"); }
         catch (Exception) { SetServiceState("failed", "服务停止失败"); }
         finally { StartServerButton.IsEnabled = true; }
     }
@@ -376,9 +394,9 @@ public sealed partial class MainWindow : Window
         ServerMessage.Message = "请检查剪贴板是否可用，然后重试。";
         ServerMessage.IsOpen = true;
     }
-    public bool CanStartFromTray => !exiting && (serviceState is "stopped" or "failed") && !serverController.IsRunning;
+    public bool CanStartFromTray => !exiting && (serviceState is "stopped" or "failed") && !serverController.IsRunning && !intelNpuController.IsRunning;
     public bool IsLlamaBackendRunning => serverController.IsRunning;
-    public bool CanStopFromTray => !exiting && (serviceState is "running" or "unresponsive" or "failed") && (serverController.IsRunning || unifiedProxy.IsRunning || npuProxy.IsRunning);
+    public bool CanStopFromTray => !exiting && (serviceState is "running" or "unresponsive" or "failed") && (serverController.IsRunning || unifiedProxy.IsRunning || npuProxy.IsRunning || intelNpuController.IsRunning);
     public bool TrayModelsAccessible => !exiting && serviceState == "running" && unifiedProxy.IsRunning;
     public bool CanControlModelsFromTray => TrayModelsAccessible && !modelActionPending;
     public Task StartFromTrayAsync() => StartServerAsync();
@@ -421,6 +439,14 @@ public sealed partial class MainWindow : Window
             _ = RefreshSyclDevicesAsync();
             _ = RefreshServerVersionAsync();
             ModelsPath.Text = settings.ModelsDirectory;
+            IntelNpuServerPath.Text = settings.IntelNpuServerExePath;
+            IntelNpuModelsPath.Text = settings.IntelNpuModelsDirectory;
+            IntelNpuMaxModels.Value = settings.IntelNpuMaxLoadedModels;
+            IntelNpuIdleSleep.Value = settings.IntelNpuIdleSleepSeconds;
+            IntelNpuIdleUnload.Value = settings.IntelNpuIdleUnloadSeconds;
+            IntelNpuContext.Value = settings.IntelNpuContextSize;
+            IntelNpuLayers.Value = settings.IntelNpuLayers ?? -1;
+            if (!string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath)) _ = ProbeIntelNpuServerAsync();
             FastFlowLmPath.Text = settings.FastFlowLmExePath;
             _ = RefreshFastFlowLmVersionAsync();
             FastFlowLmModelsPath.Text = settings.FastFlowLmModelsDirectory;
@@ -687,6 +713,126 @@ public sealed partial class MainWindow : Window
         GpuSettingsContent.Visibility = ReferenceEquals(sender, GpuTab) ? Visibility.Visible : Visibility.Collapsed;
         AmdNpuSettingsContent.Visibility = ReferenceEquals(sender, AmdNpuTab) ? Visibility.Visible : Visibility.Collapsed;
         IntelNpuSettingsContent.Visibility = ReferenceEquals(sender, IntelNpuTab) ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void ChooseIntelNpuServer_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var path = ServerFilePicker.Pick(WindowNative.GetWindowHandle(this));
+            if (path == null) return;
+            IntelNpuServerPath.Text = path;
+            await ProbeIntelNpuServerAsync();
+        }
+        catch (Exception ex) { ShowIntelNpuMessage(InfoBarSeverity.Error, "无法选择文件", ex.Message); }
+    }
+
+    private async void IntelNpuServerPath_LostFocus(object sender, RoutedEventArgs e) => await ProbeIntelNpuServerAsync();
+
+    private async Task<bool> ProbeIntelNpuServerAsync()
+    {
+        var path = IntelNpuServerPath.Text.Trim();
+        var generation = ++intelNpuProbeGeneration;
+        if (!Path.IsPathFullyQualified(path) || !File.Exists(path) || !string.Equals(Path.GetFileName(path), "llama-server.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            IntelNpuVersion.Text = "请选择有效的 llama-server.exe。";
+            return false;
+        }
+        IntelNpuVersion.Text = "正在检测 OpenVINO 和 NPU…";
+        try
+        {
+            var devices = await ServerDeviceProbe.ListAsync(path);
+            var version = await ServerVersionProbe.GetVersionAsync(path);
+            if (generation != intelNpuProbeGeneration || !string.Equals(path, IntelNpuServerPath.Text.Trim(), StringComparison.OrdinalIgnoreCase)) return false;
+            bool openVino = System.Linq.Enumerable.Any(devices, d => d.Name.StartsWith("OPENVINO", StringComparison.OrdinalIgnoreCase));
+            var npu = ServerDeviceProbe.SelectIntelNpu(devices);
+            IntelNpuVersion.Text = !openVino ? $"{version} · 未检测到 OpenVINO 后端" : npu == null ? $"{version} · OpenVINO 已检测，未检测到 NPU（检查驱动）" : $"{version} · OpenVINO NPU：{npu.Name} {npu.Description}";
+            return openVino;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception or OperationCanceledException)
+        {
+            if (generation == intelNpuProbeGeneration) IntelNpuVersion.Text = "检测失败：" + ex.Message;
+            return false;
+        }
+    }
+
+    private async void ChooseIntelNpuModels_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new FolderPicker();
+            picker.FileTypeFilter.Add("*");
+            InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+            var folder = await picker.PickSingleFolderAsync();
+            if (folder != null) IntelNpuModelsPath.Text = folder.Path;
+        }
+        catch (Exception ex) { ShowIntelNpuMessage(InfoBarSeverity.Error, "无法选择目录", ex.Message); }
+    }
+
+    private void ShowIntelNpuMessage(InfoBarSeverity severity, string title, string message)
+    {
+        IntelNpuMessage.Severity = severity;
+        IntelNpuMessage.Title = title;
+        IntelNpuMessage.Message = message;
+        IntelNpuMessage.IsOpen = true;
+    }
+
+    private async void SaveIntelNpuSettings_Click(object sender, RoutedEventArgs e)
+    {
+        if (!settingsLoaded) return;
+        string path = IntelNpuServerPath.Text.Trim(), models = IntelNpuModelsPath.Text.Trim();
+        if (!Path.IsPathFullyQualified(models) || !Directory.Exists(models) || string.Equals(Path.TrimEndingDirectorySeparator(models), Path.TrimEndingDirectorySeparator(Path.GetPathRoot(models)!), StringComparison.OrdinalIgnoreCase))
+        {
+            ShowIntelNpuMessage(InfoBarSeverity.Error, "模型目录无效", "请选择存在的非磁盘根目录。");
+            return;
+        }
+        static bool Valid(double value, int min, int max) => !double.IsNaN(value) && value >= min && value <= max && value == Math.Truncate(value);
+        if (!Valid(IntelNpuMaxModels.Value, 1, 64) || !Valid(IntelNpuIdleSleep.Value, 0, 86400) || !Valid(IntelNpuIdleUnload.Value, 0, 86400) || !Valid(IntelNpuContext.Value, 0, 1048576) || !Valid(IntelNpuLayers.Value, -1, 999) || (IntelNpuIdleSleep.Value > 0 && IntelNpuIdleUnload.Value > 0 && IntelNpuIdleUnload.Value < IntelNpuIdleSleep.Value))
+        {
+            ShowIntelNpuMessage(InfoBarSeverity.Error, "参数无效", "请检查参数范围和空闲时间。卸载时间不能小于睡眠时间。");
+            return;
+        }
+        if (!await ProbeIntelNpuServerAsync() || !string.Equals(path, IntelNpuServerPath.Text.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            ShowIntelNpuMessage(InfoBarSeverity.Error, "OpenVINO 检测失败", "请选择包含 OpenVINO 后端的 llama-server。");
+            return;
+        }
+        await settingsEditGate.WaitAsync();
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            settings.IntelNpuServerExePath = path;
+            settings.IntelNpuModelsDirectory = models;
+            settings.IntelNpuMaxLoadedModels = (int)IntelNpuMaxModels.Value;
+            settings.IntelNpuIdleSleepSeconds = (int)IntelNpuIdleSleep.Value;
+            settings.IntelNpuIdleUnloadSeconds = (int)IntelNpuIdleUnload.Value;
+            settings.IntelNpuContextSize = (int)IntelNpuContext.Value;
+            settings.IntelNpuLayers = IntelNpuLayers.Value < 0 ? null : (int)IntelNpuLayers.Value;
+            await settingsService.SaveAsync(settings);
+            ShowIntelNpuMessage(InfoBarSeverity.Success, "Intel NPU 设置已保存", unifiedProxy.IsRunning ? "重启服务后生效。" : "启动服务后生效。");
+        }
+        catch (Exception ex) { ShowIntelNpuMessage(InfoBarSeverity.Error, "保存失败", ex.Message); }
+        finally { settingsEditGate.Release(); }
+    }
+
+    private async void ClearIntelNpuSettings_Click(object sender, RoutedEventArgs e)
+    {
+        if (!settingsLoaded) return;
+        await settingsEditGate.WaitAsync();
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            settings.IntelNpuServerExePath = "";
+            settings.IntelNpuModelsDirectory = "";
+            await settingsService.SaveAsync(settings);
+            ++intelNpuProbeGeneration;
+            IntelNpuServerPath.Text = "";
+            IntelNpuModelsPath.Text = "";
+            IntelNpuVersion.Text = "版本：未检测";
+            ShowIntelNpuMessage(InfoBarSeverity.Success, "Intel NPU 配置已清除", unifiedProxy.IsRunning ? "重启服务后生效。" : "");
+        }
+        catch (Exception ex) { ShowIntelNpuMessage(InfoBarSeverity.Error, "清除失败", ex.Message); }
+        finally { settingsEditGate.Release(); }
     }
 
     private async Task DetectNpusAsync()
@@ -1028,7 +1174,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
             var models = await modelLibrary.ScanAsync(settings.ModelsDirectory);
-            var profiles = await profileService.LoadAsync();
+            var profiles = await profileService.RefreshAsync(models);
             foreach (var model in models)
             {
                 model.IsDecisionModel = decisionModels.Contains(model.NativeName);
@@ -1036,9 +1182,12 @@ public sealed partial class MainWindow : Window
                 if (profile != null) model.SetName(profile.Name);
             }
             ModelsList.ItemsSource = models;
-            ModelsMessage.Severity = InfoBarSeverity.Informational;
+            var unconfigured = System.Linq.Enumerable.Count(models, model => !System.Linq.Enumerable.Any(profiles, p => string.Equals(p.ModelPath, model.Path, StringComparison.OrdinalIgnoreCase)));
+            ModelsMessage.Severity = unconfigured > 0 ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
             ModelsMessage.Title = $"发现 {models.Count} 个模型";
-            ModelsMessage.Message = "模型状态由服务提供；配置可在右侧面板中调整。";
+            ModelsMessage.Message = unconfigured > 0
+                ? $"{unconfigured} 个模型的名称与已有配置重复，未自动创建配置；请先处理名称冲突。"
+                : "模型状态由服务提供；配置可在右侧面板中调整。";
             ModelsMessage.IsOpen = true;
             await RefreshModelStatesAsync();
         }

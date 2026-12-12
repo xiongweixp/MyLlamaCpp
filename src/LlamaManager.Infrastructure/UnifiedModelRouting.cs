@@ -1,6 +1,6 @@
 namespace LlamaManager.Infrastructure;
 
-public enum ModelBackend { Gpu, Npu }
+public enum ModelBackend { Gpu, Npu, IntelNpu }
 
 public static class UnifiedModelRouting
 {
@@ -33,12 +33,15 @@ public static class UnifiedModelRouting
         throw new KeyNotFoundException("未找到指定的 FLM 决策模型。");
     }
 
-    public static ModelBackend Resolve(string? model, string path, IEnumerable<string> gpuModels, IEnumerable<FastFlowLmModelMapping> npuModels)
+    public static ModelBackend Resolve(string? model, string path, IEnumerable<string> gpuModels, IEnumerable<FastFlowLmModelMapping> npuModels, IEnumerable<string>? intelModels = null)
     {
         if (string.Equals(path.TrimEnd('/'), "/v1/systemone", StringComparison.OrdinalIgnoreCase))
             return ModelBackend.Npu;
         if (string.IsNullOrWhiteSpace(model))
             throw new InvalidDataException("请求必须指定模型名称。");
+
+        if (intelModels?.Any(name => string.Equals(name, model, StringComparison.OrdinalIgnoreCase)) == true)
+            return ModelBackend.IntelNpu;
 
         bool gpu = gpuModels.Any(name => string.Equals(name, model, StringComparison.OrdinalIgnoreCase));
         bool npu = npuModels.Any(entry => string.Equals(entry.Name, model, StringComparison.OrdinalIgnoreCase) ||

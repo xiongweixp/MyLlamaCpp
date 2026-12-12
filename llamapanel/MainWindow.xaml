@@ -78,7 +78,7 @@
                     <StackPanel Orientation="Horizontal" Margin="-24,0,0,0">
                         <RadioButton x:Name="GpuTab" Content="GPU" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" IsChecked="True" Checked="SettingsTab_Checked" />
                         <RadioButton x:Name="AmdNpuTab" Content="NPU (AMD)" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="SettingsTab_Checked" />
-                        <RadioButton x:Name="IntelNpuTab" Content="NPU (Intel)" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="SettingsTab_Checked" />
+                        <RadioButton x:Name="IntelNpuTab" Content="NPU (Intel)" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
                     </StackPanel>
                     <StackPanel x:Name="GpuSettingsContent" Spacing="18" Margin="0,16,0,0">
                     <StackPanel Spacing="4">
@@ -186,7 +186,41 @@
                                 <Button Content="保存设置" Style="{StaticResource AccentButtonStyle}" Click="SaveNpuSettings_Click" />
                             </StackPanel>
                         </StackPanel>
-                        <TextBlock x:Name="IntelNpuSettingsContent" Visibility="Collapsed" Text="配置将在后续版本提供。" Margin="0,16,0,0" />
+                        <StackPanel x:Name="IntelNpuSettingsContent" Visibility="Collapsed" Spacing="14" Margin="0,16,0,0">
+                            <TextBlock Text="llama-server · Intel NPU" FontSize="18" FontWeight="SemiBold" />
+                            <TextBlock x:Name="IntelNpuVersion" Text="版本：未检测" Opacity="0.7" TextWrapping="Wrap" />
+                            <TextBlock Text="使用 OpenVINO 版本和 GGUF 模型；统一接口中的模型名以 intel-npu/ 开头。" Opacity="0.7" TextWrapping="Wrap" />
+                            <Grid ColumnDefinitions="180,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="20" RowSpacing="14">
+                                <TextBlock Text="llama-server 可执行文件" VerticalAlignment="Center" />
+                                <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <TextBox x:Name="IntelNpuServerPath" AutomationProperties.Name="Intel NPU llama-server" LostFocus="IntelNpuServerPath_LostFocus" />
+                                    <Button Grid.Column="1" Content="选择文件" Click="ChooseIntelNpuServer_Click" />
+                                </Grid>
+                                <TextBlock Grid.Row="1" Text="模型库目录" VerticalAlignment="Center" />
+                                <Grid Grid.Row="1" Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <TextBox x:Name="IntelNpuModelsPath" AutomationProperties.Name="Intel NPU 模型库目录" />
+                                    <Button Grid.Column="1" Content="选择目录" Click="ChooseIntelNpuModels_Click" />
+                                </Grid>
+                                <TextBlock Grid.Row="2" Text="最多同时加载的模型数" VerticalAlignment="Center" />
+                                <NumberBox x:Name="IntelNpuMaxModels" Grid.Row="2" Grid.Column="1" Minimum="1" Maximum="64" SpinButtonPlacementMode="Inline" />
+                                <TextBlock Grid.Row="3" Text="模型空闲时间（秒）" VerticalAlignment="Center" />
+                                <Grid Grid.Row="3" Grid.Column="1" ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="8">
+                                    <TextBlock Text="睡眠" VerticalAlignment="Center" />
+                                    <NumberBox x:Name="IntelNpuIdleSleep" Grid.Column="1" Minimum="0" Maximum="86400" SpinButtonPlacementMode="Inline" />
+                                    <TextBlock Grid.Column="2" Text="卸载" VerticalAlignment="Center" />
+                                    <NumberBox x:Name="IntelNpuIdleUnload" Grid.Column="3" Minimum="0" Maximum="86400" SpinButtonPlacementMode="Inline" />
+                                </Grid>
+                                <TextBlock Grid.Row="4" Text="默认上下文长度（0 默认）" VerticalAlignment="Center" />
+                                <NumberBox x:Name="IntelNpuContext" Grid.Row="4" Grid.Column="1" Minimum="0" Maximum="1048576" SpinButtonPlacementMode="Inline" />
+                                <TextBlock Grid.Row="5" Text="默认卸载层数（-1 默认）" VerticalAlignment="Center" />
+                                <NumberBox x:Name="IntelNpuLayers" Grid.Row="5" Grid.Column="1" Minimum="-1" Maximum="999" SpinButtonPlacementMode="Inline" />
+                                <StackPanel Grid.Row="6" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+                                    <Button Content="清除配置" Click="ClearIntelNpuSettings_Click" />
+                                    <Button Content="保存设置" Style="{StaticResource AccentButtonStyle}" Click="SaveIntelNpuSettings_Click" />
+                                </StackPanel>
+                            </Grid>
+                            <InfoBar x:Name="IntelNpuMessage" IsOpen="False" IsClosable="True" />
+                        </StackPanel>
                     </StackPanel>
                     </Border>
                     <Border x:Name="ServerControlPanel" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"

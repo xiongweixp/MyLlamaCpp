@@ -2,6 +2,70 @@ using LlamaManager.Domain;
 using LlamaManager.Infrastructure;
 using System.Net.Http.Json;
 
+{
+    var refreshDirectory = Path.Combine(Path.GetTempPath(), "llamapanel-profile-refresh-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(refreshDirectory);
+    try
+    {
+        var service = new ModelProfileService(refreshDirectory);
+        var model = new ModelEntry("model-a", Path.Combine(refreshDirectory, "a.gguf"), 0, true, false);
+        var other = new ModelEntry("model-b", Path.Combine(refreshDirectory, "b.gguf"), 0, true, false);
+        await File.WriteAllTextAsync(Path.Combine(refreshDirectory, "model-profiles.json"), "");
+        var created = await service.RefreshAsync([model]);
+        Check(created.Count == 1 && (await service.LoadAsync()).Count == 1, "Refresh must rebuild an empty profile file.");
+        await service.SaveAsync(new ModelProfile { Name = "model-a", ModelPath = model.Path, ContextSize = 16384 });
+        var refreshed = await service.RefreshAsync([model, other]);
+        Check(refreshed.Count == 2 && refreshed.Single(p => p.ModelPath == model.Path).ContextSize == 16384, "Refresh must preserve saved parameters and add new models.");
+        var duplicate = new ModelEntry("model-a", Path.Combine(refreshDirectory, "c.gguf"), 0, true, false);
+        Check((await service.RefreshAsync([duplicate])).Count == 2, "Refresh must not create conflicting model names.");
+    }
+    finally { Directory.Delete(refreshDirectory, true); }
+}
+
+if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_NPU") == "1")
+{
+    var serverPath = Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_SERVER")!;
+    var modelDirectory = Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_MODELS")!;
+    var dataDirectory = Path.Combine(Path.GetTempPath(), "llamapanel-intel-test-" + Guid.NewGuid().ToString("N"));
+    var config = new AppSettings { IntelNpuServerExePath = serverPath, IntelNpuModelsDirectory = modelDirectory, IntelNpuContextSize = 512, IntelNpuLayers = 999, Port = FreeLoopbackPort() };
+    using var gpu = new ServerController(Path.Combine(dataDirectory, "gpu"));
+    using var intel = new ServerController(Path.Combine(dataDirectory, "intel"));
+    intel.LogLine += Console.WriteLine;
+    await using var npu = new FastFlowLmProxy();
+    await using var front = new UnifiedProxy(gpu, npu, intelNpu: intel);
+    try
+    {
+        await intel.StartAsync(config.ForIntelNpu(), internalOnly: true, intelNpu: true);
+        await front.StartAsync(config);
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = Timeout.InfiniteTimeSpan };
+        System.Text.Json.Nodes.JsonArray models = new();
+        for (int attempt = 0; attempt < 30 && models.Count == 0; attempt++)
+        {
+            var list = System.Text.Json.Nodes.JsonNode.Parse(await client.GetStringAsync($"http://127.0.0.1:{config.Port}/v1/models"))!;
+            models = list["data"]!.AsArray();
+            if (models.Count == 0) await Task.Delay(500);
+        }
+        if (models.Count == 0 || models.Any(model => !model!["id"]!.GetValue<string>().StartsWith("intel-npu/", StringComparison.Ordinal)))
+            throw new Exception("Intel NPU models were not exposed by the unified proxy: " + models.ToJsonString());
+        using var directProps = await client.GetAsync($"http://127.0.0.1:{intel.BackendPort}/props");
+        using var routedProps = await client.GetAsync($"http://127.0.0.1:{config.Port}/props");
+        if (directProps.StatusCode != routedProps.StatusCode) throw new Exception("Model-less props must route to the Intel NPU server when it is the only llama backend.");
+        using var missing = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/models/load", new { model = "intel-npu/missing" });
+        if (missing.StatusCode != System.Net.HttpStatusCode.NotFound) throw new Exception("Unknown Intel NPU model must be rejected.");
+        if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_INFERENCE") == "1")
+        {
+            var modelName = models[0]!["id"]!.GetValue<string>();
+            using var inferenceTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+            using var response = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/v1/chat/completions", new { model = modelName, messages = new[] { new { role = "user", content = "Say hello." } }, max_tokens = 8 }, inferenceTimeout.Token);
+            var content = await response.Content.ReadAsStringAsync(inferenceTimeout.Token);
+            if (!response.IsSuccessStatusCode || !content.Contains("choices")) throw new Exception($"Intel NPU inference failed: {response.StatusCode} {content}");
+            Console.WriteLine("Intel NPU inference passed: " + content);
+        }
+        Console.WriteLine($"Intel NPU server and unified catalog passed: {models.Count} models.");
+    }
+    finally { await front.StopAsync(); await intel.StopAsync(); }
+}
+
 if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_D3") == "1")
 {
     using var gpu = new ServerController();
@@ -317,6 +381,10 @@ Reject(() => ModelParameterRegistry.Parallel.ParseInput(1025));
 Reject(() => ModelParameterRegistry.Validate(new ModelProfile { BatchSize = 32, MicroBatchSize = 64 }));
 
 var syclDevices = ServerDeviceProbe.ParseDevices("Available devices:\n  SYCL0: Intel Arc B580 (12118 MiB, 12078 MiB free)\n  SYCL1: Intel Graphics (27699 MiB, 25552 MiB free)\n");
+var openVinoDevices = ServerDeviceProbe.ParseDevices("OPENVINO0: GGML_OPENVINO_DEVICE=CPU\nOPENVINO1: GGML_OPENVINO_DEVICE=NPU\nOPENVINO2: GGML_OPENVINO_DEVICE=GPU.0\n");
+Check(ServerDeviceProbe.SelectIntelNpu(openVinoDevices)?.Name == "OPENVINO1", "Intel NPU selection must use the OpenVINO device mapping.");
+Check(ServerDeviceProbe.SelectIntelNpu(syclDevices) == null, "A non-OpenVINO backend must not be treated as an Intel NPU.");
+Check(ServerDeviceProbe.OpenVinoDevice(openVinoDevices[2]) == "GPU.0", "OpenVINO GPU mapping must remain supported.");
 Check(ServerDeviceProbe.SelectDevices(syclDevices, true).Select(d => d.Name).SequenceEqual(["SYCL0", "SYCL1"]), "Both SYCL devices must be selected when enabled.");
 Check(ServerDeviceProbe.SelectDevices(syclDevices).Single().Name == "SYCL0", "Multi-GPU must be disabled by default.");
 Check(ServerDeviceProbe.SelectDevices(syclDevices.Take(1).ToArray()).Single().Name == "SYCL0", "A single SYCL device must remain usable.");
@@ -361,6 +429,10 @@ try
     var decisionMappings = await FastFlowLmModelMappings.LoadAsync(new AppSettings { FastFlowLmExePath = Path.Combine(directory, "flm.exe"), FastFlowLmModelsDirectory = Path.Combine(directory, "models") });
     Check(decisionMappings.Single(item => item.Tag == "d3:flash").IsDecision, "Decision capability must come from the FLM catalog.");
     Check(UnifiedModelRouting.Resolve("gpu-model", "/v1/completion", ["gpu-model"], mappings) == ModelBackend.Gpu, "Singular completion must route by model.");
+    Check(UnifiedModelRouting.Resolve("intel-npu/gpu-model", "/v1/completion", ["gpu-model"], mappings, ["intel-npu/gpu-model"]) == ModelBackend.IntelNpu, "Intel NPU models must route independently of GPU models with the same name.");
+    var intelCatalog = System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"gpu-model\",\"status\":{\"value\":\"loaded\"}}]}")!.AsObject();
+    var withIntel = UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"gpu-model\"}]}")!.AsObject(), mappings, intelResponse: intelCatalog);
+    Check(withIntel["data"]!.AsArray().Any(entry => entry!["id"]!.GetValue<string>() == "intel-npu/gpu-model" && entry["status"]!["value"]!.GetValue<string>() == "loaded"), "Intel NPU catalog must expose namespaced models and preserve status.");
     Check(UnifiedModelRouting.Resolve("alias", "/v1/chat/completions", ["gpu-model"], mappings) == ModelBackend.Npu, "NPU aliases must route to NPU.");
     Check(UnifiedModelRouting.Resolve(null, "/v1/systemone", [], mappings) == ModelBackend.Npu, "System One must route to NPU without a model name.");
     var combined = UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"object\":\"list\",\"data\":[{\"id\":\"gpu-model\",\"status\":{\"value\":\"loaded\"}}]}")!.AsObject(), mappings);

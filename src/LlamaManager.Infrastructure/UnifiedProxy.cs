@@ -16,6 +16,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
 {
     private const int MaxRequestBytes = 64 * 1024 * 1024;
     private readonly ServerController gpu;
+    private readonly ServerController? intelNpu;
     private readonly FastFlowLmProxy npu;
     private readonly Func<CancellationToken, Task<IReadOnlySet<string>>> getDecisionModels;
     private readonly Uri startLuxBaseUri;
@@ -34,9 +35,10 @@ public sealed class UnifiedProxy : IAsyncDisposable
     private AppSettings? settings;
     private ModelBackend? activeBackend;
 
-    public UnifiedProxy(ServerController gpu, FastFlowLmProxy npu, Func<CancellationToken, Task<IReadOnlySet<string>>>? getDecisionModels = null, Uri? startLuxBaseUri = null, IStartLuxContainer? startLuxContainer = null)
+    public UnifiedProxy(ServerController gpu, FastFlowLmProxy npu, Func<CancellationToken, Task<IReadOnlySet<string>>>? getDecisionModels = null, Uri? startLuxBaseUri = null, IStartLuxContainer? startLuxContainer = null, ServerController? intelNpu = null)
     {
         this.gpu = gpu;
+        this.intelNpu = intelNpu;
         this.npu = npu;
         this.startLuxContainer = startLuxContainer;
         this.getDecisionModels = getDecisionModels ?? (token => DecisionModelCatalog.LoadAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "decision-models.json"), token));
@@ -159,12 +161,21 @@ public sealed class UnifiedProxy : IAsyncDisposable
         return (await JsonNode.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token))?.AsObject() ?? throw new InvalidDataException("GPU 模型列表为空。");
     }
 
-    private async Task<(JsonObject Gpu, IReadOnlyList<FastFlowLmModelMapping> Npu)> CatalogsAsync(CancellationToken token)
+    private async Task<JsonObject> IntelCatalogAsync(CancellationToken token)
+    {
+        if (intelNpu?.IsRunning != true) return new JsonObject { ["object"] = "list", ["data"] = new JsonArray() };
+        using var response = await client.GetAsync($"http://127.0.0.1:{intelNpu.BackendPort}/models", token);
+        response.EnsureSuccessStatusCode();
+        return (await JsonNode.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token))?.AsObject() ?? throw new InvalidDataException("Intel NPU 模型列表为空。");
+    }
+
+    private async Task<(JsonObject Gpu, IReadOnlyList<FastFlowLmModelMapping> Npu, JsonObject Intel)> CatalogsAsync(CancellationToken token)
     {
         var gpuModels = await GpuCatalogAsync(token);
         var npuModels = npu.IsRunning ? await npu.GetMappingsAsync(token) : Array.Empty<FastFlowLmModelMapping>();
-        _ = UnifiedModelCatalog.Merge(gpuModels, npuModels);
-        return (gpuModels, npuModels);
+        var intelModels = await IntelCatalogAsync(token);
+        _ = UnifiedModelCatalog.Merge(gpuModels, npuModels, intelResponse: intelModels);
+        return (gpuModels, npuModels, intelModels);
     }
 
     public async Task<IReadOnlyDictionary<string, string>> GetModelStatesAsync(CancellationToken token = default)
@@ -172,9 +183,9 @@ public sealed class UnifiedProxy : IAsyncDisposable
         await switching.WaitAsync(token);
         try
         {
-            var (gpuCatalog, npuModels) = await CatalogsAsync(token);
+            var (gpuCatalog, npuModels, intelModels) = await CatalogsAsync(token);
             var loaded = npu.IsRunning ? await npu.GetLoadedModelTagsAsync(token) : null;
-            var catalog = UnifiedModelCatalog.Merge(gpuCatalog, npuModels, loaded);
+            var catalog = UnifiedModelCatalog.Merge(gpuCatalog, npuModels, loaded, intelResponse: intelModels);
             return catalog["data"]!.AsArray().ToDictionary(
                 item => item!["id"]!.GetValue<string>(),
                 item => item!["status"]?["failed"]?.GetValue<bool>() == true ? "failed" : item!["status"]?["value"]?.GetValue<string>() ?? "unknown",
@@ -205,16 +216,31 @@ public sealed class UnifiedProxy : IAsyncDisposable
     {
         if (activeBackend == backend) return;
         generation.Cancel(); generation.Dispose(); generation = new CancellationTokenSource();
+        var previousBackend = activeBackend;
         activeBackend = null;
+        if (backend != ModelBackend.Npu && npu.IsRunning) await npu.UnloadModelsAsync(token);
+        if (backend != ModelBackend.IntelNpu && intelNpu?.IsRunning == true && previousBackend == ModelBackend.IntelNpu)
+        {
+            await intelNpu.StopAsync(token, force: true);
+            await intelNpu.StartAsync(settings!.ForIntelNpu(), token, internalOnly: true, intelNpu: true);
+        }
         if (backend == ModelBackend.Gpu)
         {
-            if (npu.IsRunning) await npu.UnloadModelsAsync(token);
             if (!gpu.IsRunning) throw new InvalidOperationException("GPU 服务未运行。");
         }
-        else
+        else if (backend == ModelBackend.Npu)
         {
             if (!npu.IsRunning) throw new InvalidOperationException("NPU 服务未运行。");
             if (gpu.IsRunning)
+            {
+                await gpu.StopAsync(token, force: true);
+                await gpu.StartAsync(settings!, token, internalOnly: true);
+            }
+        }
+        else
+        {
+            if (intelNpu?.IsRunning != true) throw new InvalidOperationException("Intel NPU 服务未运行。");
+            if (previousBackend == ModelBackend.Gpu && gpu.IsRunning)
             {
                 await gpu.StopAsync(token, force: true);
                 await gpu.StartAsync(settings!, token, internalOnly: true);
@@ -228,13 +254,15 @@ public sealed class UnifiedProxy : IAsyncDisposable
         await switching.WaitAsync(token);
         try
         {
-            var (gpuCatalog, npuModels) = await CatalogsAsync(token);
+            var (gpuCatalog, npuModels, intelModels) = await CatalogsAsync(token);
             var names = gpuCatalog["data"]!.AsArray().Select(item => item!["id"]!.GetValue<string>());
-            var backend = UnifiedModelRouting.Resolve(name, load ? "/models/load" : "/models/unload", names, npuModels);
+            var intelNames = intelModels["data"]!.AsArray().Select(item => "intel-npu/" + item!["id"]!.GetValue<string>());
+            var backend = UnifiedModelRouting.Resolve(name, load ? "/models/load" : "/models/unload", names, npuModels, intelNames);
             var mapping = backend == ModelBackend.Npu ? npuModels.First(item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, name, StringComparison.OrdinalIgnoreCase)) : null;
             using var loading = load ? TrackLoading(backend, mapping?.Path ?? name) : null;
             if (load) await SwitchAsync(backend, token);
-            if (backend == ModelBackend.Gpu) await gpu.SetModelLoadedAsync(name, load, token);
+            if (backend == ModelBackend.IntelNpu) await intelNpu!.SetModelLoadedAsync(name["intel-npu/".Length..], load, token);
+            else if (backend == ModelBackend.Gpu) await gpu.SetModelLoadedAsync(name, load, token);
             else
             {
                 var loaded = await npu.GetLoadedModelTagsAsync(token);
@@ -249,6 +277,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
     {
         IDisposable? loading = null;
         IDisposable? startLuxLease = null;
+        string requestId = Guid.NewGuid().ToString("N")[..8];
         try
         {
             string path = context.Request.Url?.AbsolutePath.TrimEnd('/') ?? "";
@@ -260,7 +289,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
                     var catalogs = await CatalogsAsync(token);
                     var loaded = npu.IsRunning ? await npu.GetLoadedModelTagsAsync(token) : null;
                     var decisionModels = await getDecisionModels(token);
-                    await WriteJsonAsync(context, UnifiedModelCatalog.Merge(catalogs.Gpu, catalogs.Npu, loaded, decisionModels, gpu.ActiveNativeNames), token);
+                    await WriteJsonAsync(context, UnifiedModelCatalog.Merge(catalogs.Gpu, catalogs.Npu, loaded, decisionModels, gpu.ActiveNativeNames, catalogs.Intel), token);
                 }
                 finally { switching.Release(); }
                 return;
@@ -288,6 +317,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
                     json = JsonNode.Parse(body)?.AsObject();
             }
             string? model = json?["model"]?.GetValue<string>() ?? context.Request.QueryString["model"];
+            LogLine?.Invoke($"统一服务 [{requestId}] {context.Request.HttpMethod} {path}，模型：{model ?? "(未指定)"}");
             if (context.Request.HttpMethod == "POST" && (path == "/models/load" || path == "/models/unload"))
             {
                 if (string.IsNullOrWhiteSpace(model)) throw new InvalidDataException("请求必须指定模型名称。");
@@ -319,14 +349,16 @@ public sealed class UnifiedProxy : IAsyncDisposable
                     ModelBackend backend;
                     if (context.Request.HttpMethod == "GET" && path == "/props" && string.IsNullOrWhiteSpace(model))
                     {
-                        if (!gpu.IsRunning) throw new InvalidOperationException("llama-server 未运行。");
-                        backend = ModelBackend.Gpu;
+                        if (gpu.IsRunning) backend = ModelBackend.Gpu;
+                        else if (intelNpu?.IsRunning == true) backend = ModelBackend.IntelNpu;
+                        else throw new InvalidOperationException("llama-server 未运行。");
                         requestToken = CancellationTokenSource.CreateLinkedTokenSource(token);
                     }
                     else
                     {
-                        var (gpuCatalog, npuModels) = await CatalogsAsync(token);
+                        var (gpuCatalog, npuModels, intelModels) = await CatalogsAsync(token);
                         var names = gpuCatalog["data"]!.AsArray().Select(item => item!["id"]!.GetValue<string>()).ToArray();
+                        var intelNames = intelModels["data"]!.AsArray().Select(item => "intel-npu/" + item!["id"]!.GetValue<string>()).ToArray();
                         bool decisionRequest = context.Request.HttpMethod == "POST" && path.Equals("/v1/systemone", StringComparison.OrdinalIgnoreCase);
                         FastFlowLmModelMapping? decision = null;
                         if (decisionRequest)
@@ -349,7 +381,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
                                 body = JsonSerializer.SerializeToUtf8Bytes(json);
                             }
                         }
-                        backend = decisionRequest ? ModelBackend.Npu : UnifiedModelRouting.Resolve(model, path, names, npuModels);
+                        backend = decisionRequest ? ModelBackend.Npu : UnifiedModelRouting.Resolve(model, path, names, npuModels, intelNames);
                         if (context.Request.HttpMethod == "POST" && (decision != null || !string.IsNullOrWhiteSpace(model)))
                         {
                             if (backend == ModelBackend.Npu)
@@ -365,6 +397,11 @@ public sealed class UnifiedProxy : IAsyncDisposable
                                 loading = TrackLoading(backend, model!);
                         }
                         await SwitchAsync(backend, token);
+                        if (backend == ModelBackend.IntelNpu && json != null && model != null)
+                        {
+                            json["model"] = model["intel-npu/".Length..];
+                            body = JsonSerializer.SerializeToUtf8Bytes(json);
+                        }
                         if (backend == ModelBackend.Npu && decision == null && context.Request.HttpMethod == "POST" && !string.IsNullOrWhiteSpace(model))
                         {
                             var match = npuModels.FirstOrDefault(item => string.Equals(item.Name, model, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, model, StringComparison.OrdinalIgnoreCase));
@@ -386,10 +423,14 @@ public sealed class UnifiedProxy : IAsyncDisposable
                         }
                         requestToken = CancellationTokenSource.CreateLinkedTokenSource(token, generation.Token);
                     }
-                    targetUri = new Uri($"http://127.0.0.1:{(backend == ModelBackend.Gpu ? gpu.BackendPort : npu.ProxyPort)}{context.Request.RawUrl}");
+                    var rawUrl = context.Request.RawUrl!;
+                    if (backend == ModelBackend.IntelNpu && context.Request.QueryString["model"] != null)
+                        rawUrl = rawUrl.Replace(Uri.EscapeDataString(model!), Uri.EscapeDataString(model!["intel-npu/".Length..]), StringComparison.OrdinalIgnoreCase).Replace(model!, model!["intel-npu/".Length..], StringComparison.OrdinalIgnoreCase);
+                    targetUri = new Uri($"http://127.0.0.1:{(backend == ModelBackend.Gpu ? gpu.BackendPort : backend == ModelBackend.IntelNpu ? intelNpu!.BackendPort : npu.ProxyPort)}{rawUrl}");
                 }
                 finally { switching.Release(); }
             }
+            LogLine?.Invoke($"统一服务 [{requestId}] 转发至 {targetUri.GetLeftPart(UriPartial.Path)}");
             using (requestToken)
             using (var request = new HttpRequestMessage(new HttpMethod(context.Request.HttpMethod), targetUri))
             {
@@ -399,6 +440,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
                     if (header != null && !header.Equals("Host", StringComparison.OrdinalIgnoreCase) && !header.Equals("Connection", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) && !header.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
                         request.Headers.TryAddWithoutValidation(header, context.Request.Headers.GetValues(header) ?? []);
                 using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestToken.Token);
+                LogLine?.Invoke($"统一服务 [{requestId}] 后端响应 {(int)response.StatusCode}");
                 loading?.Dispose(); loading = null;
                 context.Response.StatusCode = (int)response.StatusCode;
                 foreach (var header in response.Headers.Concat(response.Content.Headers))
@@ -415,7 +457,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
         }
         catch (Exception ex) when (ex is IOException or InvalidOperationException or HttpRequestException or OperationCanceledException or HttpListenerException or JsonException or KeyNotFoundException)
         {
-            LogLine?.Invoke("统一服务请求失败：" + ex.Message);
+            LogLine?.Invoke($"统一服务 [{requestId}] 请求失败：" + ex.Message);
             try
             {
                 context.Response.StatusCode = ex is KeyNotFoundException ? 404 : ex is InvalidDataException or JsonException ? 400 : 502;

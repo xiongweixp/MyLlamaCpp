@@ -96,7 +96,7 @@ public sealed class ServerController : IDisposable
         this.dataDirectory = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LlamaManager");
     }
 
-    public async Task StartAsync(AppSettings settings, CancellationToken token = default, bool internalOnly = false)
+    public async Task StartAsync(AppSettings settings, CancellationToken token = default, bool internalOnly = false, bool intelNpu = false)
     {
         await gate.WaitAsync(token);
         try
@@ -118,11 +118,17 @@ public sealed class ServerController : IDisposable
             {
                 bool multiGpu = settings.EnableSyclMultiGpu && string.Equals(settings.ServerExePath, settings.SyclMultiGpuServerPath, StringComparison.OrdinalIgnoreCase);
                 bool cudaMultiGpu = settings.EnableCudaMultiGpu && string.Equals(settings.ServerExePath, settings.CudaMultiGpuServerPath, StringComparison.OrdinalIgnoreCase);
-                gpus = ServerDeviceProbe.SelectDevices(await ServerDeviceProbe.ListAsync(settings.ServerExePath, token), multiGpu, cudaMultiGpu);
-                LogLine?.Invoke(gpus.Count == 0 ? "未检测到受支持的 GPU，使用服务程序默认设备。" : $"自动选择 GPU：{string.Join("；", gpus.Select(g => $"{g.Name} {g.Description}"))}。" + (gpus.Count > 1 ? " 已启用多 GPU 分层。" : ""));
+                var devices = await ServerDeviceProbe.ListAsync(settings.ServerExePath, token);
+                if (intelNpu)
+                {
+                    var device = ServerDeviceProbe.SelectIntelNpu(devices) ?? throw new InvalidOperationException("未检测到 OpenVINO NPU 设备，请检查服务程序和 NPU 驱动。");
+                    gpus = [device];
+                }
+                else gpus = ServerDeviceProbe.SelectDevices(devices, multiGpu, cudaMultiGpu);
+                LogLine?.Invoke(gpus.Count == 0 ? "未检测到受支持的 GPU，使用服务程序默认设备。" : $"自动选择{(intelNpu ? " Intel NPU" : " GPU")}：{string.Join("；", gpus.Select(g => $"{g.Name} {g.Description}"))}。" + (gpus.Count > 1 ? " 已启用多 GPU 分层。" : ""));
             }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested) { LogLine?.Invoke("GPU 检测超时，使用服务程序默认设备。"); }
-            catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception)
+            catch (OperationCanceledException) when (!token.IsCancellationRequested && !intelNpu) { LogLine?.Invoke("GPU 检测超时，使用服务程序默认设备。"); }
+            catch (Exception ex) when (!intelNpu && ex is (InvalidOperationException or IOException or System.ComponentModel.Win32Exception))
             { LogLine?.Invoke("GPU 检测失败，使用服务程序默认设备：" + ex.Message); }
             int selectedPort = 0;
             do
