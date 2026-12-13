@@ -3,6 +3,47 @@ using LlamaManager.Infrastructure;
 using System.Net.Http.Json;
 
 {
+    var mockPort = FreeLoopbackPort();
+    var ingressPort = FreeLoopbackPort();
+    while (ingressPort == mockPort) ingressPort = FreeLoopbackPort();
+    using var mock = new System.Net.HttpListener();
+    using var ingress = new System.Net.HttpListener();
+    mock.Prefixes.Add($"http://127.0.0.1:{mockPort}/");
+    ingress.Prefixes.Add($"http://127.0.0.1:{ingressPort}/");
+    mock.Start(); ingress.Start();
+    using var gpu = new ServerController();
+    await using var amd = new FastFlowLmProxy();
+    await using var proxy = new UnifiedProxy(gpu, amd);
+    var backend = Task.Run(async () =>
+    {
+        for (int i = 0; i < 2; i++)
+        {
+            var context = await mock.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            byte[] payload = System.Text.Encoding.UTF8.GetBytes("{\"data\":[{\"embedding\":[1,2],\"index\":0}],\"usage\":{\"prompt_tokens\":2,\"total_tokens\":2}}");
+            using var buffer = new MemoryStream();
+            using (var gzip = new System.IO.Compression.GZipStream(buffer, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true)) await gzip.WriteAsync(payload);
+            context.Response.Headers["Content-Encoding"] = "gzip";
+            context.Response.ContentType = "application/json";
+            context.Response.ContentLength64 = buffer.Length;
+            await context.Response.OutputStream.WriteAsync(buffer.ToArray());
+            context.Response.Close();
+        }
+    });
+    using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
+    client.DefaultRequestHeaders.AcceptEncoding.ParseAdd("gzip");
+    var incoming = client.PostAsJsonAsync($"http://127.0.0.1:{ingressPort}/v1/embeddings", new { model = "test", input = new[] { "a", "b" } });
+    var received = await ingress.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(10));
+    var body = System.Text.Json.Nodes.JsonNode.Parse("{\"model\":\"test\",\"input\":[\"a\",\"b\"]}")!.AsObject();
+    var method = typeof(UnifiedProxy).GetMethod("ForwardEmbeddingBatchAsync", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+    await (Task)method.Invoke(proxy, [received, new Uri($"http://127.0.0.1:{mockPort}/v1/embeddings"), body, body["input"]!.AsArray(), "test", CancellationToken.None])!;
+    received.Response.Close();
+    using var result = await incoming;
+    var json = System.Text.Json.Nodes.JsonNode.Parse(await result.Content.ReadAsStringAsync())!;
+    Check(result.IsSuccessStatusCode && json["data"]!.AsArray().Count == 2 && json["usage"]!["total_tokens"]!.GetValue<int>() == 4, "Compressed embedding responses must be decompressed and combined.");
+    await backend;
+}
+
+{
     var dir = Path.Combine(Path.GetTempPath(), "llamapanel-intel-settings-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(dir);
     try
@@ -68,6 +109,7 @@ if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_EMBEDDINGS") == "1
         int? processId = intel.ProcessId;
         await front.StartAsync(config);
         using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromMinutes(5) };
+        client.DefaultRequestHeaders.AcceptEncoding.ParseAdd("gzip");
         string modelName = Path.GetFileName(Path.TrimEndingDirectorySeparator(modelDirectory));
         var list = System.Text.Json.Nodes.JsonNode.Parse(await client.GetStringAsync($"http://127.0.0.1:{config.Port}/v1/models"))!;
         var item = list["data"]!.AsArray().Single(entry => entry!["id"]!.GetValue<string>() == modelName)!;

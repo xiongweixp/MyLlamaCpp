@@ -23,6 +23,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
     private readonly IStartLuxContainer? startLuxContainer;
     private readonly SemaphoreSlim switching = new(1, 1);
     private readonly HttpClient client = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false }) { Timeout = Timeout.InfiniteTimeSpan };
+    private readonly HttpClient embeddingClient = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false, AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate | DecompressionMethods.Brotli }) { Timeout = Timeout.InfiniteTimeSpan };
     private readonly object sync = new();
     private readonly HashSet<Task> requests = [];
     private readonly Dictionary<(ModelBackend Backend, string Name), int> loadingModels = new();
@@ -408,6 +409,8 @@ public sealed class UnifiedProxy : IAsyncDisposable
                                     if (!loaded.Contains(match.Tag)) loading = TrackLoading(backend, match.Path);
                                 }
                             }
+                            else if (backend == ModelBackend.IntelNpu && intelModels["data"]!.AsArray().FirstOrDefault(item => string.Equals(item?["id"]?.GetValue<string>(), model, StringComparison.OrdinalIgnoreCase)) is JsonNode intelEntry && intelEntry["status"]?["value"]?.GetValue<string>() != "loaded")
+                                loading = TrackLoading(backend, model!);
                             else if (gpuCatalog["data"]!.AsArray().FirstOrDefault(item => string.Equals(item?["id"]?.GetValue<string>(), model, StringComparison.OrdinalIgnoreCase)) is JsonNode entry && entry["status"]?["value"]?.GetValue<string>() != "loaded")
                                 loading = TrackLoading(backend, model!);
                         }
@@ -528,9 +531,9 @@ public sealed class UnifiedProxy : IAsyncDisposable
             body["input"] = inputs[index]!.GetValue<string>();
             using var request = new HttpRequestMessage(HttpMethod.Post, target) { Content = JsonContent.Create(body) };
             foreach (string? header in context.Request.Headers.AllKeys)
-                if (header != null && !header.Equals("Host", StringComparison.OrdinalIgnoreCase) && !header.Equals("Connection", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) && !header.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+                if (header != null && !header.Equals("Host", StringComparison.OrdinalIgnoreCase) && !header.Equals("Connection", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) && !header.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase) && !header.Equals("Content-Type", StringComparison.OrdinalIgnoreCase) && !header.Equals("Accept-Encoding", StringComparison.OrdinalIgnoreCase))
                     request.Headers.TryAddWithoutValidation(header, context.Request.Headers.GetValues(header) ?? []);
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            using var response = await embeddingClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
             if (!response.IsSuccessStatusCode)
             {
                 context.Response.StatusCode = (int)response.StatusCode;
@@ -567,5 +570,5 @@ public sealed class UnifiedProxy : IAsyncDisposable
         generation.Dispose(); generation = new CancellationTokenSource(); activeBackend = null;
     }
 
-    public async ValueTask DisposeAsync() { await StopAsync(); generation.Dispose(); switching.Dispose(); client.Dispose(); }
+    public async ValueTask DisposeAsync() { await StopAsync(); generation.Dispose(); switching.Dispose(); client.Dispose(); embeddingClient.Dispose(); }
 }

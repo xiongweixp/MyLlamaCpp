@@ -378,9 +378,17 @@
                                         </Grid>
                                         <TextBlock Grid.Column="2" Text="{Binding Path}" ToolTipService.ToolTip="{Binding Path}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                         <TextBlock Grid.Column="3" Text="{Binding SizeDisplay}" VerticalAlignment="Center" />
-                                        <Button Grid.Column="4" Click="ToggleIntelNpuModel_Click" Tag="{Binding}" IsEnabled="{Binding CanToggle}" Width="40" Height="40" Padding="0" ToolTipService.ToolTip="{Binding ActionLabel}">
-                                            <FontIcon FontFamily="Segoe UI Symbol" Glyph="{Binding ActionGlyph}" />
-                                        </Button>
+                                        <Grid Grid.Column="4" Width="40" Height="40" HorizontalAlignment="Left">
+                                            <Button Click="ToggleIntelNpuModel_Click" Tag="{Binding}" IsEnabled="{Binding CanToggle}"
+                                                    Width="40" Height="40" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Padding="0"
+                                                    Visibility="{Binding IsBusy, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}"
+                                                    ToolTipService.ToolTip="{Binding ActionLabel}" AutomationProperties.Name="{Binding ActionLabel}">
+                                                <FontIcon FontFamily="Segoe UI Symbol" FontSize="16" Glyph="{Binding ActionGlyph}" Foreground="{Binding RuntimeState, Converter={StaticResource ModelStateColorConverter}}" />
+                                            </Button>
+                                            <ProgressRing Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center" IsActive="True" AutomationProperties.Name="{Binding ProgressState}"
+                                                          Foreground="{Binding ProgressState, Converter={StaticResource ModelStateColorConverter}}"
+                                                          Visibility="{Binding IsBusy, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}}" />
+                                        </Grid>
                                         <Button Grid.Column="5" Width="40" Height="40" Padding="0" Click="ConfigureIntelNpuModel_Click" Tag="{Binding}" ToolTipService.ToolTip="配置模型" AutomationProperties.Name="配置 Intel NPU 模型">
                                             <FontIcon Glyph="&#xE713;" />
                                         </Button>

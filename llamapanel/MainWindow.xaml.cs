@@ -1236,7 +1236,7 @@ public sealed partial class MainWindow : Window
         {
             if (!unifiedProxy.IsRunning || !intelNpuController.IsRunning) { model.RuntimeState = "服务未运行"; continue; }
             var entry = catalog == null ? null : System.Linq.Enumerable.FirstOrDefault(catalog, item => string.Equals(item?["id"]?.GetValue<string>(), model.Name, StringComparison.OrdinalIgnoreCase));
-            model.RuntimeState = entry?["status"]?["value"]?.GetValue<string>() switch { "loaded" => "已加载", "sleeping" => "休眠中", "failed" => "加载失败", "unloaded" => "未加载", _ => "服务未发现" };
+            model.RuntimeState = unifiedProxy.IsModelLoading(ModelBackend.IntelNpu, model.Name) ? "加载中" : entry?["status"]?["value"]?.GetValue<string>() switch { "loaded" => "已加载", "sleeping" => "休眠中", "failed" => "加载失败", "unloaded" => "未加载", _ => "服务未发现" };
         }
         if (selectedIntelNpuModel != null) DrawerModelState.Text = $"当前状态：{selectedIntelNpuModel.RuntimeState}";
     }
@@ -1246,6 +1246,7 @@ public sealed partial class MainWindow : Window
         if (sender is not Button { Tag: ModelEntry model } || !model.CanToggle || modelActionPending) return;
         bool load = model.RuntimeState is "未加载" or "加载失败";
         modelActionPending = true;
+        model.IsUnloading = !load;
         model.RuntimeState = load ? "加载中" : "卸载中";
         try
         {
@@ -1260,7 +1261,7 @@ public sealed partial class MainWindow : Window
             ModelsMessage.Title = "Intel NPU 模型操作失败";
             ModelsMessage.Message = ex.Message;
         }
-        finally { modelActionPending = false; ModelsMessage.IsOpen = true; RefreshIntelNpuModelStates(); }
+        finally { model.IsUnloading = false; modelActionPending = false; ModelsMessage.IsOpen = true; RefreshIntelNpuModelStates(); }
     }
 
     private void UpdateRequestLoadingStates()
