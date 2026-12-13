@@ -37,7 +37,7 @@ public sealed partial class ModelLibraryService : IModelLibraryService
                 var match = ShardPattern().Match(file.Name);
                 if (!match.Success)
                 {
-                    entries.Add(new(folderName ?? Path.GetFileNameWithoutExtension(file.Name), file.FullName, file.Length, true, projector, draftPath, ambiguousDraft));
+                    entries.Add(new ModelEntry(folderName ?? Path.GetFileNameWithoutExtension(file.Name), file.FullName, file.Length, true, projector, draftPath, ambiguousDraft) { IsEmbeddingModel = EmbeddingModelDetector.FromGguf(file.FullName) });
                     continue;
                 }
                 if (files.Any(f =>
@@ -58,7 +58,7 @@ public sealed partial class ModelLibraryService : IModelLibraryService
                     if (shard == null) complete = false;
                     else size += shard.Length;
                 }
-                entries.Add(new(folderName ?? match.Groups["prefix"].Value, file.FullName, size, complete, projector, draftPath, ambiguousDraft));
+                entries.Add(new ModelEntry(folderName ?? match.Groups["prefix"].Value, file.FullName, size, complete, projector, draftPath, ambiguousDraft) { IsEmbeddingModel = EmbeddingModelDetector.FromGguf(file.FullName) });
             }
         }
         return entries.OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToArray();

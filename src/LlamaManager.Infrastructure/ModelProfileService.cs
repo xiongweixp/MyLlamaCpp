@@ -94,7 +94,7 @@ public sealed class ModelProfileService(string directory)
         finally { Gate.Release(); }
     }
 
-    public static string RenderPreset(IEnumerable<ModelProfile> profiles, AppSettings settings)
+    public static string RenderPreset(IEnumerable<ModelProfile> profiles, AppSettings settings, IReadOnlySet<string>? embeddingPaths = null)
     {
         var list = profiles.ToArray();
         if (list.GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1))
@@ -107,6 +107,7 @@ public sealed class ModelProfileService(string directory)
             Validate(profile);
             if (!File.Exists(profile.ModelPath)) throw new FileNotFoundException("模型配置中的文件不存在，请重新选择模型。", profile.ModelPath);
             result.Append('\n').Append('[').Append(profile.Name).Append("]\nmodel = ").Append(profile.ModelPath).Append('\n');
+            if (embeddingPaths?.Contains(profile.ModelPath) == true) result.Append("embedding = true\n");
             ModelParameterRegistry.AppendPreset(result, profile);
             if (!string.IsNullOrWhiteSpace(profile.DsparkDraftModelPath))
             {

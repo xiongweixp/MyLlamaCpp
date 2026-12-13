@@ -5,6 +5,8 @@ namespace LlamaManager.Infrastructure;
 public sealed class FastFlowLmModel(string nativeName, string path, long sizeBytes, bool hasConfig, bool hasTokenizer) : INotifyPropertyChanged
 {
     public bool IsDecisionModel { get; set; }
+    public bool IsEmbeddingModel { get; set; }
+    public bool IsGenerationModel => !IsDecisionModel && !IsEmbeddingModel;
     private string? configuredName;
     private bool editingNameActive;
     private string runtimeState = "服务未运行";
@@ -69,7 +71,7 @@ public sealed class FastFlowLmModelLibrary
                 bool tokenizer = File.Exists(System.IO.Path.Combine(folder.FullName, "tokenizer.json")) ||
                     File.Exists(System.IO.Path.Combine(folder.FullName, "tokenizer.model"));
                 long size = folder.EnumerateFiles("*.q4nx").Sum(file => file.Length);
-                models.Add(new FastFlowLmModel(candidate.Model.Name, candidate.Model.FullName, size, config, tokenizer));
+                models.Add(new FastFlowLmModel(candidate.Model.Name, candidate.Model.FullName, size, config, tokenizer) { IsEmbeddingModel = EmbeddingModelDetector.FromDirectory(folder.FullName, candidate.Model.Name) });
             }
             return models.OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase).ThenBy(m => m.Path, StringComparer.OrdinalIgnoreCase).ToArray();
         }, token);

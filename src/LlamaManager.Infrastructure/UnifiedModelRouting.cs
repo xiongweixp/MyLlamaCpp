@@ -40,14 +40,12 @@ public static class UnifiedModelRouting
         if (string.IsNullOrWhiteSpace(model))
             throw new InvalidDataException("请求必须指定模型名称。");
 
-        if (intelModels?.Any(name => string.Equals(name, model, StringComparison.OrdinalIgnoreCase)) == true)
-            return ModelBackend.IntelNpu;
-
         bool gpu = gpuModels.Any(name => string.Equals(name, model, StringComparison.OrdinalIgnoreCase));
         bool npu = npuModels.Any(entry => string.Equals(entry.Name, model, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(entry.Tag, model, StringComparison.OrdinalIgnoreCase));
-        if (gpu && npu) throw new InvalidDataException("GPU 和 NPU 模型名称冲突，请修改模型名称。");
-        if (!gpu && !npu) throw new KeyNotFoundException("未找到指定的模型。");
-        return gpu ? ModelBackend.Gpu : ModelBackend.Npu;
+        bool intel = intelModels?.Any(name => string.Equals(name, model, StringComparison.OrdinalIgnoreCase)) == true;
+        if ((gpu ? 1 : 0) + (npu ? 1 : 0) + (intel ? 1 : 0) > 1) throw new InvalidDataException("不同引擎的模型名称冲突，请修改模型名称。");
+        if (!gpu && !npu && !intel) throw new KeyNotFoundException("未找到指定的模型。");
+        return gpu ? ModelBackend.Gpu : npu ? ModelBackend.Npu : ModelBackend.IntelNpu;
     }
 }

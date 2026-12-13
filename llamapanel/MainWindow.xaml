@@ -14,8 +14,12 @@
                         <TextBlock Text="决策模型" FontSize="11" Foreground="{ThemeResource SystemFillColorCautionBrush}" />
                     </Border>
                     <Border BorderBrush="{ThemeResource SystemFillColorSuccessBrush}" BorderThickness="1" CornerRadius="4" Padding="5,2"
-                            Visibility="{Binding IsDecisionModel, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}">
+                            Visibility="{Binding IsGenerationModel, Converter={StaticResource LoadingVisibilityConverter}}">
                         <TextBlock Text="生成模型" FontSize="11" Foreground="{ThemeResource SystemFillColorSuccessBrush}" />
+                    </Border>
+                    <Border BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" BorderThickness="1" CornerRadius="4" Padding="5,2"
+                            Visibility="{Binding IsEmbeddingModel, Converter={StaticResource LoadingVisibilityConverter}}">
+                        <TextBlock Text="文本嵌入" FontSize="11" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
                     </Border>
                 </Grid>
             </DataTemplate>
@@ -187,13 +191,13 @@
                             </StackPanel>
                         </StackPanel>
                         <StackPanel x:Name="IntelNpuSettingsContent" Visibility="Collapsed" Spacing="14" Margin="0,16,0,0">
-                            <TextBlock Text="llama-server · Intel NPU" FontSize="18" FontWeight="SemiBold" />
+                            <TextBlock Text="OpenVINO Model Server · Intel NPU" FontSize="18" FontWeight="SemiBold" />
                             <TextBlock x:Name="IntelNpuVersion" Text="版本：未检测" Opacity="0.7" TextWrapping="Wrap" />
-                            <TextBlock Text="使用 OpenVINO 版本和 GGUF 模型；统一接口中的模型名以 intel-npu/ 开头。" Opacity="0.7" TextWrapping="Wrap" />
+                            <TextBlock Text="使用 OVMS 和 OpenVINO IR 模型；统一接口使用模型名称，按需加载一个模型。文本嵌入模型暂不自动空闲卸载。" Opacity="0.7" TextWrapping="Wrap" />
                             <Grid ColumnDefinitions="180,*" RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="20" RowSpacing="14">
-                                <TextBlock Text="llama-server 可执行文件" VerticalAlignment="Center" />
+                                <TextBlock Text="OVMS 可执行文件" VerticalAlignment="Center" />
                                 <Grid Grid.Column="1" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                                    <TextBox x:Name="IntelNpuServerPath" AutomationProperties.Name="Intel NPU llama-server" LostFocus="IntelNpuServerPath_LostFocus" />
+                                    <TextBox x:Name="IntelNpuServerPath" AutomationProperties.Name="Intel NPU OVMS" LostFocus="IntelNpuServerPath_LostFocus" />
                                     <Button Grid.Column="1" Content="选择文件" Click="ChooseIntelNpuServer_Click" />
                                 </Grid>
                                 <TextBlock Grid.Row="1" Text="模型库目录" VerticalAlignment="Center" />
@@ -201,19 +205,17 @@
                                     <TextBox x:Name="IntelNpuModelsPath" AutomationProperties.Name="Intel NPU 模型库目录" />
                                     <Button Grid.Column="1" Content="选择目录" Click="ChooseIntelNpuModels_Click" />
                                 </Grid>
-                                <TextBlock Grid.Row="2" Text="最多同时加载的模型数" VerticalAlignment="Center" />
-                                <NumberBox x:Name="IntelNpuMaxModels" Grid.Row="2" Grid.Column="1" Minimum="1" Maximum="64" SpinButtonPlacementMode="Inline" />
-                                <TextBlock Grid.Row="3" Text="模型空闲时间（秒）" VerticalAlignment="Center" />
-                                <Grid Grid.Row="3" Grid.Column="1" ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="8">
-                                    <TextBlock Text="睡眠" VerticalAlignment="Center" />
-                                    <NumberBox x:Name="IntelNpuIdleSleep" Grid.Column="1" Minimum="0" Maximum="86400" SpinButtonPlacementMode="Inline" />
-                                    <TextBlock Grid.Column="2" Text="卸载" VerticalAlignment="Center" />
-                                    <NumberBox x:Name="IntelNpuIdleUnload" Grid.Column="3" Minimum="0" Maximum="86400" SpinButtonPlacementMode="Inline" />
-                                </Grid>
+                                <TextBlock Grid.Row="2" Text="最多同时加载的模型数" VerticalAlignment="Center" Visibility="Collapsed" />
+                                <NumberBox x:Name="IntelNpuMaxModels" Grid.Row="2" Grid.Column="1" Minimum="1" Maximum="64" SpinButtonPlacementMode="Inline" Visibility="Collapsed" />
+                                <StackPanel Grid.Row="3" VerticalAlignment="Center" Spacing="4">
+                                    <TextBlock Text="空闲卸载时间（秒）" />
+                                    <TextBlock Text="0 关闭；卸载后请求自动重载" FontSize="12" Opacity="0.7" />
+                                </StackPanel>
+                                <NumberBox x:Name="IntelOvmsIdleUnload" Grid.Row="3" Grid.Column="1" Minimum="0" Maximum="86400" SpinButtonPlacementMode="Inline" AutomationProperties.Name="Intel NPU 空闲卸载时间" />
                                 <TextBlock Grid.Row="4" Text="默认上下文长度（0 默认）" VerticalAlignment="Center" />
                                 <NumberBox x:Name="IntelNpuContext" Grid.Row="4" Grid.Column="1" Minimum="0" Maximum="1048576" SpinButtonPlacementMode="Inline" />
-                                <TextBlock Grid.Row="5" Text="默认卸载层数（-1 默认）" VerticalAlignment="Center" />
-                                <NumberBox x:Name="IntelNpuLayers" Grid.Row="5" Grid.Column="1" Minimum="-1" Maximum="999" SpinButtonPlacementMode="Inline" />
+                                <TextBlock Grid.Row="5" Text="默认卸载层数（-1 默认）" VerticalAlignment="Center" Visibility="Collapsed" />
+                                <NumberBox x:Name="IntelNpuLayers" Grid.Row="5" Grid.Column="1" Minimum="-1" Maximum="999" SpinButtonPlacementMode="Inline" Visibility="Collapsed" />
                                 <StackPanel Grid.Row="6" Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
                                     <Button Content="清除配置" Click="ClearIntelNpuSettings_Click" />
                                     <Button Content="保存设置" Style="{StaticResource AccentButtonStyle}" Click="SaveIntelNpuSettings_Click" />
@@ -274,6 +276,7 @@
                             <StackPanel Orientation="Horizontal" Margin="-16,0,0,0">
                                 <RadioButton x:Name="GpuModelsTab" Content="GPU 模型" GroupName="ModelTabs" Style="{StaticResource SettingsTabStyle}" IsChecked="True" Checked="ModelsTab_Checked" />
                                 <RadioButton x:Name="NpuModelsTab" Content="NPU 模型" GroupName="ModelTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="ModelsTab_Checked" />
+                                <RadioButton x:Name="IntelNpuModelsTab" Content="NPU (Intel) 模型" GroupName="ModelTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="ModelsTab_Checked" />
                             </StackPanel>
                             <InfoBar x:Name="ModelsMessage" IsOpen="False" IsClosable="True" />
                         </StackPanel>
@@ -358,6 +361,33 @@
                                 </DataTemplate>
                             </ListView.ItemTemplate>
                         </ListView>
+                        <ListView Grid.Row="2" x:Name="IntelNpuModelsList" SelectionMode="None" HorizontalContentAlignment="Stretch" Visibility="Collapsed">
+                            <ListView.ItemTemplate>
+                                <DataTemplate>
+                                    <Grid ColumnDefinitions="60,2*,3*,70,40,40" ColumnSpacing="8" Padding="0,8">
+                                        <ContentControl Content="{Binding}" ContentTemplate="{StaticResource ModelKindTemplate}" VerticalContentAlignment="Center" HorizontalContentAlignment="Left" />
+                                        <Grid Grid.Column="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+                                            <TextBlock Text="{Binding Name, Mode=OneWay}" ToolTipService.ToolTip="{Binding Name, Mode=OneWay}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Visibility="{Binding EditingNameActive, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}, ConverterParameter=inverse}" />
+                                            <TextBox Text="{Binding EditingName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" KeyDown="RenameIntelNpuModel_KeyDown" Tag="{Binding}" AutomationProperties.Name="Intel NPU 模型显示名称" Visibility="{Binding EditingNameActive, Mode=OneWay, Converter={StaticResource LoadingVisibilityConverter}}" />
+                                            <Button Grid.Column="1" Click="EditIntelNpuModelName_Click" Tag="{Binding}" ToolTipService.ToolTip="{Binding EditNameLabel, Mode=OneWay}" AutomationProperties.Name="{Binding EditNameLabel, Mode=OneWay}" Padding="6">
+                                                <FontIcon Glyph="{Binding EditNameGlyph, Mode=OneWay}" FontSize="14" />
+                                            </Button>
+                                            <Button Grid.Column="2" Click="CopyIntelNpuModelName_Click" Tag="{Binding}" ToolTipService.ToolTip="复制模型显示名称" AutomationProperties.Name="复制模型显示名称" Padding="6">
+                                                <FontIcon Glyph="&#xE8C8;" FontSize="14" />
+                                            </Button>
+                                        </Grid>
+                                        <TextBlock Grid.Column="2" Text="{Binding Path}" ToolTipService.ToolTip="{Binding Path}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                        <TextBlock Grid.Column="3" Text="{Binding SizeDisplay}" VerticalAlignment="Center" />
+                                        <Button Grid.Column="4" Click="ToggleIntelNpuModel_Click" Tag="{Binding}" IsEnabled="{Binding CanToggle}" Width="40" Height="40" Padding="0" ToolTipService.ToolTip="{Binding ActionLabel}">
+                                            <FontIcon FontFamily="Segoe UI Symbol" Glyph="{Binding ActionGlyph}" />
+                                        </Button>
+                                        <Button Grid.Column="5" Width="40" Height="40" Padding="0" Click="ConfigureIntelNpuModel_Click" Tag="{Binding}" ToolTipService.ToolTip="配置模型" AutomationProperties.Name="配置 Intel NPU 模型">
+                                            <FontIcon Glyph="&#xE713;" />
+                                        </Button>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
                         <StackPanel Grid.Row="3" Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right">
                             <Button x:Name="OpenModelConfigButton" Content="打开配置文件" Click="OpenModelConfig_Click" />
                             <Button Content="打开模型类型清单" Click="OpenDecisionModels_Click" ToolTipService.ToolTip="修改后点击刷新模型库" />
@@ -424,6 +454,25 @@
                                     <TextBlock Text="0 继承全局上下文设置；FLM 可能调整输入值。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                     <NumberBox x:Name="NpuModelPrefill" Header="预填充分块长度" Minimum="0" Maximum="1048576" SpinButtonPlacementMode="Inline" />
                                     <TextBlock Text="0 使用 FLM 默认值；保存后重新加载模型生效。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <StackPanel x:Name="IntelNpuModelConfigContent" Spacing="18" Visibility="Collapsed">
+                                    <NumberBox x:Name="IntelModelInputLength" Header="最大输入长度（token）" Minimum="0" Maximum="1048576" SpinButtonPlacementMode="Inline" />
+                                    <TextBlock x:Name="IntelModelInputHint" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
+                                    <StackPanel x:Name="IntelEmbeddingSettings" Spacing="18" Visibility="Collapsed">
+                                        <ComboBox x:Name="IntelModelPooling" Header="Pooling" HorizontalAlignment="Stretch" AutomationProperties.Name="文本嵌入池化方式">
+                                            <ComboBoxItem Content="自动（使用模型配置）" Tag="" />
+                                            <ComboBoxItem Content="LAST" Tag="LAST" />
+                                            <ComboBoxItem Content="MEAN" Tag="MEAN" />
+                                            <ComboBoxItem Content="CLS" Tag="CLS" />
+                                        </ComboBox>
+                                        <ComboBox x:Name="IntelModelTruncate" Header="超长输入" HorizontalAlignment="Stretch" AutomationProperties.Name="文本嵌入超长输入处理">
+                                            <ComboBoxItem Content="使用默认值（不截断）" Tag="default" />
+                                            <ComboBoxItem Content="不截断，返回错误" Tag="false" />
+                                            <ComboBoxItem Content="截断到最大输入长度" Tag="true" />
+                                        </ComboBox>
+                                        <TextBlock Text="Pooling 会影响向量结果；部分 OVMS/NPU 组合即使开启截断仍可能拒绝超长输入。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
+                                    </StackPanel>
+                                    <TextBlock Text="保存后重新加载该模型生效；不会修改原始模型文件。" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                 </StackPanel>
                                 <InfoBar x:Name="ModelConfigMessage" IsOpen="False" IsClosable="True" />
                             </StackPanel>

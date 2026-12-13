@@ -6,6 +6,8 @@ public sealed record ModelEntry(string NativeName, string Path, long SizeBytes, 
     string? DsparkDraftModelPath = null, bool DsparkAmbiguous = false) : INotifyPropertyChanged
 {
     public bool IsDecisionModel { get; set; }
+    public bool IsEmbeddingModel { get; set; }
+    public bool IsGenerationModel => !IsDecisionModel && !IsEmbeddingModel;
     private string? configuredName;
     private bool editingName;
     public string Name => configuredName ?? NativeName;

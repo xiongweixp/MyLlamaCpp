@@ -19,8 +19,10 @@ public sealed class ServerController : IDisposable
     private string? sessionModelsDirectory;
     private IReadOnlyDictionary<string, string> activeModelNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyDictionary<string, string> activeNativeNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    private IReadOnlySet<string> activeEmbeddingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     public string GetActiveModelName(string path, string fallback) => activeModelNames.TryGetValue(path, out var name) ? name : fallback;
     public IReadOnlyDictionary<string, string> ActiveNativeNames => activeNativeNames;
+    public IReadOnlySet<string> ActiveEmbeddingNames => activeEmbeddingNames;
     private Process? process;
     private ProcessJob? job;
     private ServerLogWriter? logWriter;
@@ -148,6 +150,9 @@ public sealed class ServerController : IDisposable
             var routes = scanned.Select(m => profileByPath.TryGetValue(m.Path, out var profile) ? profile : new ModelProfile { ModelPath = m.Path, Name = m.NativeName }).ToArray();
             // Keep saved configurations for other directories, but do not add them to this server's preset.
             profiles = scanned.Where(m => profileByPath.ContainsKey(m.Path)).Select(m => profileByPath[m.Path]).ToArray();
+            var embeddingPaths = scanned.Where(m => m.IsEmbeddingModel).Select(m => m.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (embeddingPaths.Count > 0)
+                profiles = profiles.Concat(routes.Where(p => embeddingPaths.Contains(p.ModelPath) && !profileByPath.ContainsKey(p.ModelPath))).ToArray();
             if (routes.GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1))
                 throw new InvalidOperationException("模型名称重复，请在模型列表中修改冲突名称。");
             bool renamed = scanned.Any(m => profileByPath.TryGetValue(m.Path, out var p) && !string.Equals(p.Name, m.NativeName, StringComparison.Ordinal));
@@ -165,7 +170,7 @@ public sealed class ServerController : IDisposable
                 var existingPreset = (await File.ReadAllTextAsync(preset, token)).Trim().TrimStart('\uFEFF');
                 if (existingPreset != "[*]" && existingPreset.Length != 0)
                     throw new InvalidOperationException("现有预设包含自定义内容，无法与模型配置安全合并。请先备份并处理该预设文件。");
-                var generated = ModelProfileService.RenderPreset(profiles, settings);
+                var generated = ModelProfileService.RenderPreset(profiles, settings, embeddingPaths);
                 preset = Path.Combine(directory, "session-preset-" + Guid.NewGuid().ToString("N") + ".ini");
                 await File.WriteAllTextAsync(preset, generated, new UTF8Encoding(false), token);
                 sessionPreset = preset;
@@ -250,6 +255,8 @@ public sealed class ServerController : IDisposable
                 activeModelNames = routes.ToDictionary(p => p.ModelPath, p => p.Name, StringComparer.OrdinalIgnoreCase);
                 activeNativeNames = scanned.Zip(routes, (model, route) => (route.Name, model.NativeName))
                     .ToDictionary(item => item.Name, item => item.NativeName, StringComparer.OrdinalIgnoreCase);
+                activeEmbeddingNames = scanned.Zip(routes, (model, route) => (model.IsEmbeddingModel, route.Name))
+                    .Where(item => item.IsEmbeddingModel).Select(item => item.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 if (settings.IdleUnloadSeconds > 0)
                 {
                     idleMonitorCancellation = new CancellationTokenSource();
@@ -380,6 +387,7 @@ public sealed class ServerController : IDisposable
         sessionModelsDirectory = null;
         activeModelNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         activeNativeNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        activeEmbeddingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
     public void Dispose() { stopping = true; idleMonitorCancellation?.Cancel(); job?.Dispose(); _ = FinishLogAsync(); process?.Dispose(); DeleteSessionPreset(); }
 }

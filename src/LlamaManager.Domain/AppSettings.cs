@@ -10,8 +10,11 @@ public sealed class AppSettings
     public int IntelNpuMaxLoadedModels { get; set; } = 2;
     public int IntelNpuIdleSleepSeconds { get; set; } = 180;
     public int IntelNpuIdleUnloadSeconds { get; set; } = 360;
+    public int IntelOvmsIdleUnloadSeconds { get; set; }
     public int IntelNpuContextSize { get; set; }
     public int? IntelNpuLayers { get; set; }
+    public Dictionary<string, IntelOvmsModelSettings> IntelOvmsModelSettings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, string> IntelOvmsModelNames { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string FastFlowLmExePath { get; set; } = "";
     public string FastFlowLmModelsDirectory { get; set; } = "";
     public int FastFlowLmPort { get; set; } = 52625;
@@ -46,6 +49,19 @@ public sealed class AppSettings
         ContextSize = IntelNpuContextSize,
         GpuLayers = IntelNpuLayers
     };
+}
+
+public sealed class IntelOvmsModelSettings
+{
+    public int? InputLength { get; set; }
+    public string? Pooling { get; set; }
+    public bool? Truncate { get; set; }
+
+    public void Validate()
+    {
+        if (InputLength is < 1 or > 1048576) throw new InvalidDataException("模型最大输入长度必须介于 1 和 1048576 之间。");
+        if (Pooling is not (null or "CLS" or "LAST" or "MEAN")) throw new InvalidDataException("无效的嵌入池化方式。");
+    }
 }
 
 public sealed class FastFlowLmModelSettings

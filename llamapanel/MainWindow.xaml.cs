@@ -25,7 +25,7 @@ public sealed partial class MainWindow : Window
     private readonly FastFlowLmModelLibrary npuModelLibrary = new();
     private readonly FastFlowLmProxy npuProxy = new();
     private readonly ServerController serverController = new(GetServerDataDirectory());
-    private readonly ServerController intelNpuController = new(Path.Combine(GetServerDataDirectory(), "intel-npu"));
+    private readonly IntelOvmsController intelNpuController = new(Path.Combine(GetServerDataDirectory(), "intel-npu"));
     private readonly StartLuxContainer startLuxContainer;
     private readonly UnifiedProxy unifiedProxy;
     private bool settingsLoaded;
@@ -63,6 +63,7 @@ public sealed partial class MainWindow : Window
     private readonly DispatcherTimer modelStateTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private ModelEntry? selectedModel;
     private FastFlowLmModel? selectedNpuModel;
+    private ModelEntry? selectedIntelNpuModel;
     private readonly ModelProfileService profileService = new(GetServerDataDirectory());
     private readonly ConcurrentQueue<(DateTimeOffset Timestamp, string Text)> pendingLogLines = new();
     private readonly SolidColorBrush logTimestampBrush = new(Windows.UI.Color.FromArgb(255, 38, 135, 145));
@@ -131,7 +132,7 @@ public sealed partial class MainWindow : Window
         };
         logTimer.Tick += (_, _) => FlushLogLines();
         logTimer.Start();
-        modelStateTimer.Tick += async (_, _) => { UpdateRequestLoadingStates(); await RefreshModelStatesAsync(); await RefreshNpuModelStatesAsync(); };
+        modelStateTimer.Tick += async (_, _) => { UpdateRequestLoadingStates(); await RefreshModelStatesAsync(); await RefreshNpuModelStatesAsync(); RefreshIntelNpuModelStates(); };
         modelStateTimer.Start();
         serviceMonitorTimer.Tick += async (_, _) => await MonitorServiceAsync();
         serviceMonitorTimer.Start();
@@ -326,7 +327,7 @@ public sealed partial class MainWindow : Window
             if (string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) != string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory))
                 throw new InvalidOperationException("请同时设置 FLM 程序和 NPU 模型目录。");
             if (string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath) != string.IsNullOrWhiteSpace(settings.IntelNpuModelsDirectory))
-                throw new InvalidOperationException("请同时设置 Intel NPU 的 llama-server 和模型目录。");
+                throw new InvalidOperationException("请同时设置 Intel NPU 的 OVMS 和模型目录。");
             if (string.IsNullOrWhiteSpace(settings.ServerExePath) && string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath))
                 throw new InvalidOperationException("请至少配置一个推理引擎。");
             if (!string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && !string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory))
@@ -341,7 +342,7 @@ public sealed partial class MainWindow : Window
                 await npuProxy.StartAsync(settings);
             }
             if (!string.IsNullOrWhiteSpace(settings.ServerExePath)) await serverController.StartAsync(settings, internalOnly: true);
-            if (!string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath)) await intelNpuController.StartAsync(settings.ForIntelNpu(), internalOnly: true, intelNpu: true);
+            if (!string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath)) await intelNpuController.StartAsync(settings);
             await unifiedProxy.StartAsync(settings);
             startLuxContainer.StartMonitoring(settings.IdleUnloadSeconds);
             if (exiting) return;
@@ -442,8 +443,7 @@ public sealed partial class MainWindow : Window
             IntelNpuServerPath.Text = settings.IntelNpuServerExePath;
             IntelNpuModelsPath.Text = settings.IntelNpuModelsDirectory;
             IntelNpuMaxModels.Value = settings.IntelNpuMaxLoadedModels;
-            IntelNpuIdleSleep.Value = settings.IntelNpuIdleSleepSeconds;
-            IntelNpuIdleUnload.Value = settings.IntelNpuIdleUnloadSeconds;
+            IntelOvmsIdleUnload.Value = settings.IntelOvmsIdleUnloadSeconds;
             IntelNpuContext.Value = settings.IntelNpuContextSize;
             IntelNpuLayers.Value = settings.IntelNpuLayers ?? -1;
             if (!string.IsNullOrWhiteSpace(settings.IntelNpuServerExePath)) _ = ProbeIntelNpuServerAsync();
@@ -719,7 +719,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var path = ServerFilePicker.Pick(WindowNative.GetWindowHandle(this));
+            var path = ServerFilePicker.Pick(WindowNative.GetWindowHandle(this), "ovms.exe", "选择 ovms.exe");
             if (path == null) return;
             IntelNpuServerPath.Text = path;
             await ProbeIntelNpuServerAsync();
@@ -733,21 +733,19 @@ public sealed partial class MainWindow : Window
     {
         var path = IntelNpuServerPath.Text.Trim();
         var generation = ++intelNpuProbeGeneration;
-        if (!Path.IsPathFullyQualified(path) || !File.Exists(path) || !string.Equals(Path.GetFileName(path), "llama-server.exe", StringComparison.OrdinalIgnoreCase))
+        if (!Path.IsPathFullyQualified(path) || !File.Exists(path) || !string.Equals(Path.GetFileName(path), "ovms.exe", StringComparison.OrdinalIgnoreCase))
         {
-            IntelNpuVersion.Text = "请选择有效的 llama-server.exe。";
+            IntelNpuVersion.Text = "请选择有效的 ovms.exe。";
             return false;
         }
-        IntelNpuVersion.Text = "正在检测 OpenVINO 和 NPU…";
+        IntelNpuVersion.Text = "正在检测 OVMS 版本…";
         try
         {
-            var devices = await ServerDeviceProbe.ListAsync(path);
             var version = await ServerVersionProbe.GetVersionAsync(path);
             if (generation != intelNpuProbeGeneration || !string.Equals(path, IntelNpuServerPath.Text.Trim(), StringComparison.OrdinalIgnoreCase)) return false;
-            bool openVino = System.Linq.Enumerable.Any(devices, d => d.Name.StartsWith("OPENVINO", StringComparison.OrdinalIgnoreCase));
-            var npu = ServerDeviceProbe.SelectIntelNpu(devices);
-            IntelNpuVersion.Text = !openVino ? $"{version} · 未检测到 OpenVINO 后端" : npu == null ? $"{version} · OpenVINO 已检测，未检测到 NPU（检查驱动）" : $"{version} · OpenVINO NPU：{npu.Name} {npu.Description}";
-            return openVino;
+            bool isOvms = version.Contains("OpenVINO Model Server", StringComparison.OrdinalIgnoreCase);
+            IntelNpuVersion.Text = isOvms ? version : "无法确认 OVMS 版本：" + version;
+            return isOvms;
         }
         catch (Exception ex) when (ex is InvalidOperationException or IOException or System.ComponentModel.Win32Exception or OperationCanceledException)
         {
@@ -787,14 +785,14 @@ public sealed partial class MainWindow : Window
             return;
         }
         static bool Valid(double value, int min, int max) => !double.IsNaN(value) && value >= min && value <= max && value == Math.Truncate(value);
-        if (!Valid(IntelNpuMaxModels.Value, 1, 64) || !Valid(IntelNpuIdleSleep.Value, 0, 86400) || !Valid(IntelNpuIdleUnload.Value, 0, 86400) || !Valid(IntelNpuContext.Value, 0, 1048576) || !Valid(IntelNpuLayers.Value, -1, 999) || (IntelNpuIdleSleep.Value > 0 && IntelNpuIdleUnload.Value > 0 && IntelNpuIdleUnload.Value < IntelNpuIdleSleep.Value))
+        if (!Valid(IntelNpuContext.Value, 0, 1048576) || !Valid(IntelOvmsIdleUnload.Value, 0, 86400))
         {
-            ShowIntelNpuMessage(InfoBarSeverity.Error, "参数无效", "请检查参数范围和空闲时间。卸载时间不能小于睡眠时间。");
+            ShowIntelNpuMessage(InfoBarSeverity.Error, "参数无效", "请检查上下文长度和空闲卸载时间，均须为有效整数。");
             return;
         }
         if (!await ProbeIntelNpuServerAsync() || !string.Equals(path, IntelNpuServerPath.Text.Trim(), StringComparison.OrdinalIgnoreCase))
         {
-            ShowIntelNpuMessage(InfoBarSeverity.Error, "OpenVINO 检测失败", "请选择包含 OpenVINO 后端的 llama-server。");
+            ShowIntelNpuMessage(InfoBarSeverity.Error, "OVMS 检测失败", "请选择有效的 ovms.exe。");
             return;
         }
         await settingsEditGate.WaitAsync();
@@ -803,11 +801,8 @@ public sealed partial class MainWindow : Window
             var settings = await settingsService.LoadAsync();
             settings.IntelNpuServerExePath = path;
             settings.IntelNpuModelsDirectory = models;
-            settings.IntelNpuMaxLoadedModels = (int)IntelNpuMaxModels.Value;
-            settings.IntelNpuIdleSleepSeconds = (int)IntelNpuIdleSleep.Value;
-            settings.IntelNpuIdleUnloadSeconds = (int)IntelNpuIdleUnload.Value;
             settings.IntelNpuContextSize = (int)IntelNpuContext.Value;
-            settings.IntelNpuLayers = IntelNpuLayers.Value < 0 ? null : (int)IntelNpuLayers.Value;
+            settings.IntelOvmsIdleUnloadSeconds = (int)IntelOvmsIdleUnload.Value;
             await settingsService.SaveAsync(settings);
             ShowIntelNpuMessage(InfoBarSeverity.Success, "Intel NPU 设置已保存", unifiedProxy.IsRunning ? "重启服务后生效。" : "启动服务后生效。");
         }
@@ -1078,10 +1073,14 @@ public sealed partial class MainWindow : Window
 
     private async void ModelsTab_Checked(object sender, RoutedEventArgs e)
     {
-        if (GpuModelsHeader == null || NpuModelsHeader == null || ModelsList == null || NpuModelsList == null || OpenModelConfigButton == null) return;
+        if (GpuModelsHeader == null || NpuModelsHeader == null || ModelsList == null || NpuModelsList == null || IntelNpuModelsList == null || OpenModelConfigButton == null) return;
         bool npu = ReferenceEquals(sender, NpuModelsTab);
-        GpuModelsHeader.Visibility = ModelsList.Visibility = npu ? Visibility.Collapsed : Visibility.Visible;
-        NpuModelsHeader.Visibility = NpuModelsList.Visibility = npu ? Visibility.Visible : Visibility.Collapsed;
+        bool intel = ReferenceEquals(sender, IntelNpuModelsTab);
+        GpuModelsHeader.Visibility = ModelsList.Visibility = npu || intel ? Visibility.Collapsed : Visibility.Visible;
+        NpuModelsHeader.Visibility = npu || intel ? Visibility.Visible : Visibility.Collapsed;
+        NpuModelsList.Visibility = npu ? Visibility.Visible : Visibility.Collapsed;
+        IntelNpuModelsList.Visibility = intel ? Visibility.Visible : Visibility.Collapsed;
+        OpenModelConfigButton.Visibility = intel ? Visibility.Collapsed : Visibility.Visible;
         ToolTipService.SetToolTip(OpenModelConfigButton, npu ? "打开应用设置文件，其中包含 NPU 模型配置" : "打开 GPU 模型配置文件");
         if (ModelsPanel.Visibility == Visibility.Visible) await RefreshModelsAsync();
     }
@@ -1126,6 +1125,7 @@ public sealed partial class MainWindow : Window
         RefreshModelsButton.IsEnabled = false;
         GpuModelsTab.IsEnabled = false;
         NpuModelsTab.IsEnabled = false;
+        IntelNpuModelsTab.IsEnabled = false;
         ModelsMessage.IsOpen = false;
         try
         {
@@ -1145,15 +1145,35 @@ public sealed partial class MainWindow : Window
             }
             bool npuConfigured = !string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && !string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory);
             NpuModelsTab.Visibility = npuConfigured ? Visibility.Visible : Visibility.Collapsed;
+            bool intelConfigured = !string.IsNullOrWhiteSpace(settings.IntelNpuModelsDirectory);
+            IntelNpuModelsTab.Visibility = intelConfigured ? Visibility.Visible : Visibility.Collapsed;
             if (!npuConfigured && NpuModelsTab.IsChecked == true) GpuModelsTab.IsChecked = true;
+            if (!intelConfigured && IntelNpuModelsTab.IsChecked == true) GpuModelsTab.IsChecked = true;
+            if (IntelNpuModelsTab.IsChecked == true)
+            {
+                if (!Directory.Exists(settings.IntelNpuModelsDirectory)) throw new DirectoryNotFoundException();
+                var intelModels = IntelOvmsController.ApplyModelNames(IntelOvmsController.ScanModels(settings.IntelNpuModelsDirectory), settings.IntelOvmsModelNames);
+                IntelNpuModelsList.ItemsSource = intelModels;
+                ModelsMessage.Severity = InfoBarSeverity.Informational;
+                ModelsMessage.Title = $"发现 {intelModels.Count} 个 Intel NPU 模型";
+                ModelsMessage.Message = "统一接口使用模型名称；OVMS 每次加载一个模型。";
+                ModelsMessage.IsOpen = true;
+                RefreshIntelNpuModelStates();
+                return;
+            }
             if (NpuModelsTab.IsChecked == true)
             {
                 if (!Directory.Exists(settings.FastFlowLmModelsDirectory))
                     throw new DirectoryNotFoundException();
                 var npuModels = await npuModelLibrary.ScanAsync(settings.FastFlowLmModelsDirectory);
+                System.Collections.Generic.IReadOnlyList<FastFlowLmModelMapping> mappings;
+                try { mappings = await FastFlowLmModelMappings.LoadAsync(settings); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { mappings = Array.Empty<FastFlowLmModelMapping>(); }
                 foreach (var npuModel in npuModels)
                 {
                     npuModel.IsDecisionModel = decisionModels.Contains(npuModel.NativeName);
+                    var mapping = System.Linq.Enumerable.FirstOrDefault(mappings, item => string.Equals(item.Path, npuModel.Path, StringComparison.OrdinalIgnoreCase));
+                    npuModel.IsEmbeddingModel = !npuModel.IsDecisionModel && (npuModel.IsEmbeddingModel || mapping?.IsEmbedding == true);
                     var savedName = System.Linq.Enumerable.FirstOrDefault(settings.FastFlowLmModelNames ?? new(), pair => string.Equals(pair.Key, npuModel.Path, StringComparison.OrdinalIgnoreCase)).Value;
                     if (!string.IsNullOrWhiteSpace(savedName)) npuModel.SetName(savedName);
                 }
@@ -1178,6 +1198,7 @@ public sealed partial class MainWindow : Window
             foreach (var model in models)
             {
                 model.IsDecisionModel = decisionModels.Contains(model.NativeName);
+                if (model.IsDecisionModel) model.IsEmbeddingModel = false;
                 var profile = System.Linq.Enumerable.FirstOrDefault(profiles, p => string.Equals(p.ModelPath, model.Path, StringComparison.OrdinalIgnoreCase));
                 if (profile != null) model.SetName(profile.Name);
             }
@@ -1198,7 +1219,48 @@ public sealed partial class MainWindow : Window
             ModelsMessage.Message = "请检查模型目录是否存在且可读取，然后重试。";
             ModelsMessage.IsOpen = true;
         }
-        finally { scanningModels = false; RefreshModelsButton.IsEnabled = true; GpuModelsTab.IsEnabled = true; NpuModelsTab.IsEnabled = true; }
+        finally { scanningModels = false; RefreshModelsButton.IsEnabled = true; GpuModelsTab.IsEnabled = true; NpuModelsTab.IsEnabled = true; IntelNpuModelsTab.IsEnabled = true; }
+    }
+
+    private void RefreshIntelNpuModelStates()
+    {
+        if (modelActionPending || IntelNpuModelsList.ItemsSource is not System.Collections.Generic.IEnumerable<ModelEntry> models) return;
+        System.Text.Json.Nodes.JsonArray? catalog;
+        try { catalog = intelNpuController.GetCatalog()["data"]?.AsArray(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            foreach (var model in models) model.RuntimeState = "状态不可用";
+            return;
+        }
+        foreach (var model in models)
+        {
+            if (!unifiedProxy.IsRunning || !intelNpuController.IsRunning) { model.RuntimeState = "服务未运行"; continue; }
+            var entry = catalog == null ? null : System.Linq.Enumerable.FirstOrDefault(catalog, item => string.Equals(item?["id"]?.GetValue<string>(), model.Name, StringComparison.OrdinalIgnoreCase));
+            model.RuntimeState = entry?["status"]?["value"]?.GetValue<string>() switch { "loaded" => "已加载", "sleeping" => "休眠中", "failed" => "加载失败", "unloaded" => "未加载", _ => "服务未发现" };
+        }
+        if (selectedIntelNpuModel != null) DrawerModelState.Text = $"当前状态：{selectedIntelNpuModel.RuntimeState}";
+    }
+
+    private async void ToggleIntelNpuModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: ModelEntry model } || !model.CanToggle || modelActionPending) return;
+        bool load = model.RuntimeState is "未加载" or "加载失败";
+        modelActionPending = true;
+        model.RuntimeState = load ? "加载中" : "卸载中";
+        try
+        {
+            await unifiedProxy.ChangeModelAsync(model.Name, load);
+            ModelsMessage.Severity = InfoBarSeverity.Success;
+            ModelsMessage.Title = load ? "Intel NPU 模型已加载" : "Intel NPU 模型已卸载";
+            ModelsMessage.Message = "";
+        }
+        catch (Exception ex)
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "Intel NPU 模型操作失败";
+            ModelsMessage.Message = ex.Message;
+        }
+        finally { modelActionPending = false; ModelsMessage.IsOpen = true; RefreshIntelNpuModelStates(); }
     }
 
     private void UpdateRequestLoadingStates()
@@ -1271,16 +1333,92 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void ConfigureIntelNpuModel_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: ModelEntry model }) return;
+        selectedModel = null;
+        selectedNpuModel = null;
+        selectedIntelNpuModel = model;
+        DrawerModelName.Text = model.Name;
+        DrawerModelPath.Text = model.Path;
+        DrawerModelState.Text = $"当前状态：{model.RuntimeState}";
+        GpuModelConfigContent.Visibility = Visibility.Collapsed;
+        NpuModelConfigContent.Visibility = Visibility.Collapsed;
+        IntelNpuModelConfigContent.Visibility = Visibility.Visible;
+        IntelEmbeddingSettings.Visibility = model.IsEmbeddingModel ? Visibility.Visible : Visibility.Collapsed;
+        IntelModelInputHint.Text = model.IsEmbeddingModel
+            ? "0 继承 Intel NPU 全局设置；全局为 0 时使用 512。"
+            : "0 继承 Intel NPU 全局设置；全局为 0 时使用 OVMS 默认值。这是提示长度，不是总上下文长度。";
+        IntelModelInputLength.Value = 0;
+        IntelModelPooling.SelectedIndex = 0;
+        IntelModelTruncate.SelectedIndex = 0;
+        ModelConfigMessage.IsOpen = false;
+        SaveModelButton.IsEnabled = false;
+        ModelDrawerOverlay.Visibility = Visibility.Visible;
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            if (!ReferenceEquals(selectedIntelNpuModel, model)) return;
+            var profile = settings.IntelOvmsModelSettings == null ? null : System.Linq.Enumerable.FirstOrDefault(settings.IntelOvmsModelSettings, pair => string.Equals(pair.Key, model.Path, StringComparison.OrdinalIgnoreCase)).Value;
+            profile?.Validate();
+            IntelModelInputLength.Value = profile?.InputLength ?? 0;
+            IntelModelPooling.SelectedIndex = profile?.Pooling switch { "LAST" => 1, "MEAN" => 2, "CLS" => 3, _ => 0 };
+            IntelModelTruncate.SelectedIndex = profile?.Truncate switch { false => 1, true => 2, _ => 0 };
+            SaveModelButton.IsEnabled = true;
+        }
+        catch (Exception ex) { if (ReferenceEquals(selectedIntelNpuModel, model)) ShowModelConfigMessage(InfoBarSeverity.Error, "无法读取模型配置", ex.Message); }
+    }
+
+    private async Task SaveIntelNpuModelConfigAsync(ModelEntry model)
+    {
+        double length = IntelModelInputLength.Value;
+        if (double.IsNaN(length) || length < 0 || length > 1048576 || length != Math.Truncate(length) || IntelModelPooling.SelectedItem is not ComboBoxItem { Tag: string pooling } || IntelModelTruncate.SelectedItem is not ComboBoxItem { Tag: string truncate })
+        {
+            ShowModelConfigMessage(InfoBarSeverity.Error, "参数无效", "请输入有效的整数长度并选择池化和截断方式。");
+            return;
+        }
+        var profile = new IntelOvmsModelSettings
+        {
+            InputLength = length == 0 ? null : (int)length,
+            Pooling = model.IsEmbeddingModel && pooling.Length > 0 ? pooling : null,
+            Truncate = model.IsEmbeddingModel ? truncate switch { "true" => true, "false" => false, _ => null } : null
+        };
+        SaveModelButton.IsEnabled = false;
+        bool saved = false;
+        try
+        {
+            profile.Validate();
+            await settingsEditGate.WaitAsync();
+            try
+            {
+                var settings = await settingsService.LoadAsync();
+                settings.IntelOvmsModelSettings ??= new(StringComparer.OrdinalIgnoreCase);
+                var existing = System.Linq.Enumerable.FirstOrDefault(settings.IntelOvmsModelSettings.Keys, path => string.Equals(path, model.Path, StringComparison.OrdinalIgnoreCase));
+                if (existing != null) settings.IntelOvmsModelSettings.Remove(existing);
+                if (profile.InputLength != null || profile.Pooling != null || profile.Truncate != null) settings.IntelOvmsModelSettings[model.Path] = profile;
+                await settingsService.SaveAsync(settings);
+                saved = true;
+                await intelNpuController.UpdateModelSettingsAsync(model.Path, profile);
+            }
+            finally { settingsEditGate.Release(); }
+            if (ReferenceEquals(selectedIntelNpuModel, model)) ShowModelConfigMessage(InfoBarSeverity.Success, "配置已保存", "重新加载该模型后生效；嵌入模型若重载失败，请重启服务。");
+        }
+        catch (Exception ex) { if (ReferenceEquals(selectedIntelNpuModel, model)) ShowModelConfigMessage(InfoBarSeverity.Error, saved ? "配置已保存，无法更新运行中的服务" : "保存失败", saved ? "请重启服务使配置生效。" : ex.Message); }
+        finally { if (ReferenceEquals(selectedIntelNpuModel, model)) SaveModelButton.IsEnabled = true; }
+    }
+
     private async void ConfigureNpuModel_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: FastFlowLmModel model }) return;
         selectedModel = null;
+        selectedIntelNpuModel = null;
         selectedNpuModel = model;
         DrawerModelName.Text = model.Name;
         DrawerModelPath.Text = model.Path;
         DrawerModelState.Text = $"当前状态：{model.RuntimeState}";
         GpuModelConfigContent.Visibility = Visibility.Collapsed;
         NpuModelConfigContent.Visibility = Visibility.Visible;
+        IntelNpuModelConfigContent.Visibility = Visibility.Collapsed;
         ModelConfigMessage.IsOpen = false;
         NpuModelContext.Value = 0;
         NpuModelPrefill.Value = 0;
@@ -1340,9 +1478,11 @@ public sealed partial class MainWindow : Window
         if (sender is Button { Tag: ModelEntry model })
         {
             selectedNpuModel = null;
+            selectedIntelNpuModel = null;
             selectedModel = model;
             GpuModelConfigContent.Visibility = Visibility.Visible;
             NpuModelConfigContent.Visibility = Visibility.Collapsed;
+            IntelNpuModelConfigContent.Visibility = Visibility.Collapsed;
             DrawerModelName.Text = model.Name;
             DrawerModelPath.Text = model.Path;
             ModelPropertiesText.Text = "模型加载后可读取服务报告的参数。";
@@ -1517,6 +1657,7 @@ public sealed partial class MainWindow : Window
         ModelDrawerOverlay.Visibility = Visibility.Collapsed;
         selectedModel = null;
         selectedNpuModel = null;
+        selectedIntelNpuModel = null;
     }
 
     private void ModelDrawerBackdrop_Tapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs e)
@@ -1524,10 +1665,12 @@ public sealed partial class MainWindow : Window
         ModelDrawerOverlay.Visibility = Visibility.Collapsed;
         selectedModel = null;
         selectedNpuModel = null;
+        selectedIntelNpuModel = null;
     }
 
     private async void SaveModelConfig_Click(object sender, RoutedEventArgs e)
     {
+        if (selectedIntelNpuModel is { } intelModel) { await SaveIntelNpuModelConfigAsync(intelModel); return; }
         if (selectedNpuModel is { } npuModel) { await SaveNpuModelConfigAsync(npuModel); return; }
         var model = selectedModel;
         if (model == null) return;
@@ -1598,6 +1741,97 @@ public sealed partial class MainWindow : Window
         ModelConfigMessage.Title = title;
         ModelConfigMessage.Message = message;
         ModelConfigMessage.IsOpen = true;
+    }
+
+    private async void EditIntelNpuModelName_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: ModelEntry model } button) return;
+        if (model.EditingNameActive) { await SaveIntelNpuModelNameAsync(model); return; }
+        model.EditingName = model.Name;
+        model.EditingNameActive = true;
+        if (button.Parent is Grid grid && grid.Children[1] is TextBox editor)
+        {
+            editor.Text = model.Name;
+            editor.Focus(FocusState.Programmatic);
+            editor.SelectAll();
+        }
+    }
+
+    private async void RenameIntelNpuModel_KeyDown(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+    {
+        if (sender is not TextBox { Tag: ModelEntry model } editor) return;
+        if (e.Key == Windows.System.VirtualKey.Escape) { model.EditingNameActive = false; e.Handled = true; }
+        else if (e.Key == Windows.System.VirtualKey.Enter) { model.EditingName = editor.Text; e.Handled = true; await SaveIntelNpuModelNameAsync(model); }
+    }
+
+    private async Task SaveIntelNpuModelNameAsync(ModelEntry model)
+    {
+        if (savingModelName) return;
+        string name = model.EditingName.Trim();
+        if (name == model.Name) { model.EditingNameActive = false; return; }
+        if (string.IsNullOrWhiteSpace(name) || System.Linq.Enumerable.Any(name, char.IsControl))
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = "模型名称无效";
+            ModelsMessage.Message = "请输入非空名称，不能包含控制字符。";
+            ModelsMessage.IsOpen = true;
+            return;
+        }
+        savingModelName = true;
+        bool saved = false;
+        await settingsEditGate.WaitAsync();
+        try
+        {
+            var settings = await settingsService.LoadAsync();
+            settings.IntelOvmsModelNames ??= new(StringComparer.OrdinalIgnoreCase);
+            foreach (var other in IntelOvmsController.ApplyModelNames(IntelOvmsController.ScanModels(settings.IntelNpuModelsDirectory), settings.IntelOvmsModelNames))
+                if (!string.Equals(other.Path, model.Path, StringComparison.OrdinalIgnoreCase) && string.Equals(other.Name, name, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("模型名称与其他 Intel NPU 模型重复。");
+            if (Directory.Exists(settings.ModelsDirectory))
+            {
+                var gpuModels = await modelLibrary.ScanAsync(settings.ModelsDirectory);
+                var profiles = await profileService.LoadAsync();
+                foreach (var other in gpuModels)
+                {
+                    var profile = System.Linq.Enumerable.FirstOrDefault(profiles, item => string.Equals(item.ModelPath, other.Path, StringComparison.OrdinalIgnoreCase));
+                    if (string.Equals(profile?.Name ?? other.NativeName, name, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("模型名称与 GPU 模型重复。");
+                }
+            }
+            if (System.Linq.Enumerable.Any(serverController.ActiveNativeNames.Keys, item => string.Equals(item, name, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException("模型名称与正在运行的 GPU 模型重复。");
+            if (!string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && Directory.Exists(settings.FastFlowLmModelsDirectory) && File.Exists(Path.Combine(Path.GetDirectoryName(settings.FastFlowLmExePath)!, "model_list.json")))
+            {
+                var mappings = await FastFlowLmModelMappings.LoadAsync(settings);
+                if (System.Linq.Enumerable.Any(mappings, item => string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Tag, name, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("模型名称与 AMD NPU 模型名称或 tag 重复。");
+            }
+            var oldKey = System.Linq.Enumerable.FirstOrDefault(settings.IntelOvmsModelNames.Keys, path => string.Equals(path, model.Path, StringComparison.OrdinalIgnoreCase));
+            if (oldKey != null) settings.IntelOvmsModelNames.Remove(oldKey);
+            if (!string.Equals(name, model.NativeName, StringComparison.Ordinal)) settings.IntelOvmsModelNames[model.Path] = name;
+            await settingsService.SaveAsync(settings);
+            saved = true;
+            await intelNpuController.UpdateModelNamesAsync(settings.IntelOvmsModelNames);
+            model.SetName(name);
+            model.EditingNameActive = false;
+            if (ReferenceEquals(selectedIntelNpuModel, model)) DrawerModelName.Text = name;
+            ModelsMessage.Severity = InfoBarSeverity.Success;
+            ModelsMessage.Title = "显示名称已保存";
+            ModelsMessage.Message = "统一接口立即使用新名称，请同步更新客户端。";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or ArgumentException or InvalidOperationException)
+        {
+            ModelsMessage.Severity = InfoBarSeverity.Error;
+            ModelsMessage.Title = saved ? "名称已保存，运行中的服务未更新" : "无法保存模型名称";
+            ModelsMessage.Message = saved ? "请重启服务使新名称生效。" : ex.Message;
+        }
+        finally { settingsEditGate.Release(); savingModelName = false; ModelsMessage.IsOpen = true; }
+    }
+
+    private void CopyIntelNpuModelName_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: ModelEntry model }) return;
+        try { var data = new DataPackage(); data.SetText(model.Name); Clipboard.SetContent(data); }
+        catch (Exception) { ModelsMessage.Severity = InfoBarSeverity.Error; ModelsMessage.Title = "复制失败"; ModelsMessage.Message = "请检查剪贴板是否可用，然后重试。"; ModelsMessage.IsOpen = true; }
     }
 
     private async void EditNpuModelName_Click(object sender, RoutedEventArgs e)

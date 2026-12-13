@@ -3,6 +3,117 @@ using LlamaManager.Infrastructure;
 using System.Net.Http.Json;
 
 {
+    var dir = Path.Combine(Path.GetTempPath(), "llamapanel-intel-settings-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    try
+    {
+        var store = new SettingsService(dir);
+        var settings = new AppSettings { IntelNpuContextSize = 1024 };
+        settings.IntelOvmsModelSettings[Path.Combine(dir, "model-a")] = new IntelOvmsModelSettings { InputLength = 2048 };
+        settings.IntelOvmsModelSettings[Path.Combine(dir, "model-b")] = new IntelOvmsModelSettings { InputLength = 128, Pooling = "LAST", Truncate = true };
+        settings.IntelOvmsModelNames[Path.Combine(dir, "model-a")] = "local-alias";
+        await store.SaveAsync(settings);
+        var loaded = await store.LoadAsync();
+        Check(loaded.IntelOvmsModelSettings.Count == 2 && loaded.IntelOvmsModelSettings[Path.Combine(dir, "model-a")].InputLength == 2048 && loaded.IntelOvmsModelSettings[Path.Combine(dir, "model-b")].Pooling == "LAST" && loaded.IntelOvmsModelSettings[Path.Combine(dir, "model-b")].Truncate == true, "Per-model Intel settings must persist independently.");
+        Check(loaded.IntelOvmsModelNames[Path.Combine(dir, "model-a")] == "local-alias", "Intel model display names must persist independently of model settings.");
+        try { new IntelOvmsModelSettings { InputLength = 0 }.Validate(); throw new Exception("Zero must use inheritance, not a model override."); } catch (InvalidDataException) { }
+        try { new IntelOvmsModelSettings { Pooling = "RANK" }.Validate(); throw new Exception("Unsupported pooling must be rejected."); } catch (InvalidDataException) { }
+    }
+    finally { Directory.Delete(dir, true); }
+}
+
+{
+    var library = Path.Combine(Path.GetTempPath(), "llamapanel-ovms-scan-" + Guid.NewGuid().ToString("N"));
+    var model = Path.Combine(library, "mini");
+    Directory.CreateDirectory(model);
+    try
+    {
+        await File.WriteAllTextAsync(Path.Combine(model, "config.json"), "{}");
+        await File.WriteAllTextAsync(Path.Combine(model, "openvino_model.xml"), "");
+        Check(IntelOvmsController.ScanModels(library).Count == 0, "Incomplete IR models must not be listed.");
+        await File.WriteAllBytesAsync(Path.Combine(model, "openvino_model.bin"), [1, 2]);
+        var models = IntelOvmsController.ScanModels(library);
+        Check(models.Count == 1 && models[0].Name == "mini" && models[0].SizeBytes == 2, "OpenVINO model folders must be discovered.");
+        Check(!models[0].IsEmbeddingModel && models[0].IsGenerationModel, "Generation models must retain their type.");
+        Directory.CreateDirectory(Path.Combine(model, "1_Pooling"));
+        await File.WriteAllTextAsync(Path.Combine(model, "1_Pooling", "config.json"), "{\"pooling_mode_lasttoken\":true}");
+        Check(IntelOvmsController.ScanModels(library).Single().IsEmbeddingModel, "Pooling metadata must identify embedding models.");
+        Check(IntelOvmsController.ScanModels(model).Single().Name == "mini", "A model directory can be selected directly.");
+        var renamed = IntelOvmsController.ApplyModelNames(IntelOvmsController.ScanModels(library), new Dictionary<string, string> { [model] = "local-mini" }).Single();
+        Check(renamed.Name == "local-mini" && renamed.NativeName == "mini" && renamed.IsEmbeddingModel, "Intel aliases must preserve the model identity and type.");
+        var other = Path.Combine(library, "other");
+        Directory.CreateDirectory(other);
+        await File.WriteAllTextAsync(Path.Combine(other, "config.json"), "{}");
+        await File.WriteAllTextAsync(Path.Combine(other, "openvino_model.xml"), "");
+        await File.WriteAllTextAsync(Path.Combine(other, "openvino_model.bin"), "");
+        try { IntelOvmsController.ApplyModelNames(IntelOvmsController.ScanModels(library), new Dictionary<string, string> { [model] = "other" }); throw new Exception("Duplicate Intel aliases must be rejected."); } catch (InvalidDataException) { }
+    }
+    finally { Directory.Delete(library, true); }
+}
+
+if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_EMBEDDINGS") == "1")
+{
+    var modelDirectory = Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_MODELS")!;
+    var dataDirectory = Path.Combine(Path.GetTempPath(), "llamapanel-embedding-test-" + Guid.NewGuid().ToString("N"));
+    var config = new AppSettings { IntelNpuServerExePath = Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_SERVER")!, IntelNpuModelsDirectory = modelDirectory, IntelNpuContextSize = 128, IntelOvmsIdleUnloadSeconds = 5, Port = FreeLoopbackPort() };
+    config.IntelOvmsModelSettings[modelDirectory] = new IntelOvmsModelSettings { InputLength = 64, Pooling = "LAST", Truncate = true };
+    using var gpu = new ServerController(Path.Combine(dataDirectory, "gpu"));
+    using var intel = new IntelOvmsController(Path.Combine(dataDirectory, "intel"));
+    intel.LogLine += Console.WriteLine;
+    await using var npu = new FastFlowLmProxy();
+    await using var front = new UnifiedProxy(gpu, npu, intelNpu: intel);
+    try
+    {
+        await intel.StartAsync(config);
+        int? processId = intel.ProcessId;
+        await front.StartAsync(config);
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromMinutes(5) };
+        string modelName = Path.GetFileName(Path.TrimEndingDirectorySeparator(modelDirectory));
+        var list = System.Text.Json.Nodes.JsonNode.Parse(await client.GetStringAsync($"http://127.0.0.1:{config.Port}/v1/models"))!;
+        var item = list["data"]!.AsArray().Single(entry => entry!["id"]!.GetValue<string>() == modelName)!;
+        if (item["type"]!.GetValue<string>() != "embed") throw new Exception("Embedding type must be exposed in the unified catalog.");
+        async Task<double[]> Embed(string text)
+        {
+            using var response = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/v1/embeddings", new { model = modelName, input = text });
+            var body = await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode) throw new Exception($"Embedding failed: {response.StatusCode} {body}");
+            return System.Text.Json.Nodes.JsonNode.Parse(body)!["data"]![0]!["embedding"]!.AsArray().Select(value => value!.GetValue<double>()).ToArray();
+        }
+        var first = await Embed("The capital of China is Beijing.");
+        await intel.UpdateModelNamesAsync(new Dictionary<string, string> { [modelDirectory] = "local-embedding" });
+        modelName = "local-embedding";
+        var renamedList = System.Text.Json.Nodes.JsonNode.Parse(await client.GetStringAsync($"http://127.0.0.1:{config.Port}/v1/models"))!;
+        if (renamedList["data"]!.AsArray().Single()!["id"]!.GetValue<string>() != modelName || intel.ProcessId != processId) throw new Exception("Renaming a loaded embedding model must update the public catalog without restarting OVMS.");
+        var similar = await Embed("Beijing is the capital city of China.");
+        var unrelated = await Embed("A cat sleeps on the sofa.");
+        using var longInput = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/v1/embeddings", new { model = modelName, input = string.Join(" ", Enumerable.Repeat("hello", 100)) });
+        var longBody = await longInput.Content.ReadAsStringAsync();
+        if (!longInput.IsSuccessStatusCode && !(longInput.StatusCode == System.Net.HttpStatusCode.BadRequest && longBody.Contains("longer than allowed"))) throw new Exception("Unexpected long-input response: " + longBody);
+        var embeddingGraphs = Directory.GetFiles(Path.Combine(dataDirectory, "intel"), "graph.pbtxt", SearchOption.AllDirectories).Select(File.ReadAllText).ToArray();
+        if (!embeddingGraphs.Any(graph => graph.Contains("max_length: 64") && graph.Contains("pooling: LAST") && graph.Contains("truncate: true"))) throw new Exception("Embedding graph did not use per-model settings.");
+        using (var batchResponse = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/v1/embeddings", new { model = modelName, input = new[] { "hello", "world" } }))
+        {
+            var batchBody = await batchResponse.Content.ReadAsStringAsync();
+            var batch = System.Text.Json.Nodes.JsonNode.Parse(batchBody);
+            if (!batchResponse.IsSuccessStatusCode || batch?["data"]?.AsArray().Count != 2 || batch["data"]![1]!["index"]!.GetValue<int>() != 1 || batch["model"]!.GetValue<string>() != modelName)
+                throw new Exception("Embedding batch forwarding failed: " + batchBody);
+        }
+        static double Cosine(double[] left, double[] right) => left.Zip(right, (x, y) => x * y).Sum() / Math.Sqrt(left.Sum(x => x * x) * right.Sum(x => x * x));
+        if (first.Length != 1024 || first.Any(value => !double.IsFinite(value)) || Cosine(first, similar) <= Cosine(first, unrelated)) throw new Exception("Embedding vectors or similarity order are invalid.");
+        if (intel.ProcessId != processId) throw new Exception("Embedding request must keep OVMS resident.");
+        await Task.Delay(TimeSpan.FromSeconds(8));
+        await intel.CheckHealthAsync();
+        if ((await front.GetModelStatesAsync())[modelName] != "loaded") throw new Exception("Embedding model must remain resident when idle unloading is unsafe.");
+        var resumed = await Embed("The capital of China is Beijing.");
+        if (Cosine(first, resumed) < 0.999 || intel.ProcessId != processId) throw new Exception("Embedding model did not remain usable in the same OVMS process.");
+        await front.ChangeModelAsync(modelName, false);
+        if (intel.ProcessId != processId) throw new Exception("Embedding unload must keep OVMS resident.");
+        Console.WriteLine($"Embedding route passed: dimensions={first.Length}, similar={Cosine(first, similar):F4}, unrelated={Cosine(first, unrelated):F4}.");
+    }
+    finally { await front.StopAsync(); await intel.StopAsync(); }
+}
+
+{
     var refreshDirectory = Path.Combine(Path.GetTempPath(), "llamapanel-profile-refresh-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(refreshDirectory);
     try
@@ -27,15 +138,17 @@ if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_NPU") == "1")
     var serverPath = Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_SERVER")!;
     var modelDirectory = Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_MODELS")!;
     var dataDirectory = Path.Combine(Path.GetTempPath(), "llamapanel-intel-test-" + Guid.NewGuid().ToString("N"));
-    var config = new AppSettings { IntelNpuServerExePath = serverPath, IntelNpuModelsDirectory = modelDirectory, IntelNpuContextSize = 512, IntelNpuLayers = 999, Port = FreeLoopbackPort() };
+    var config = new AppSettings { IntelNpuServerExePath = serverPath, IntelNpuModelsDirectory = modelDirectory, IntelNpuContextSize = 1024, IntelNpuLayers = 999, IntelOvmsIdleUnloadSeconds = int.TryParse(Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_IDLE"), out var idleSeconds) ? idleSeconds : 0, Port = FreeLoopbackPort() };
+    config.IntelOvmsModelSettings[modelDirectory] = new IntelOvmsModelSettings { InputLength = 512 };
     using var gpu = new ServerController(Path.Combine(dataDirectory, "gpu"));
-    using var intel = new ServerController(Path.Combine(dataDirectory, "intel"));
+    using var intel = new IntelOvmsController(Path.Combine(dataDirectory, "intel"));
     intel.LogLine += Console.WriteLine;
     await using var npu = new FastFlowLmProxy();
     await using var front = new UnifiedProxy(gpu, npu, intelNpu: intel);
     try
     {
-        await intel.StartAsync(config.ForIntelNpu(), internalOnly: true, intelNpu: true);
+        await intel.StartAsync(config);
+        var residentProcess = intel.ProcessId ?? throw new Exception("OVMS must start before a model is requested.");
         await front.StartAsync(config);
         using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = Timeout.InfiniteTimeSpan };
         System.Text.Json.Nodes.JsonArray models = new();
@@ -45,21 +158,64 @@ if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_NPU") == "1")
             models = list["data"]!.AsArray();
             if (models.Count == 0) await Task.Delay(500);
         }
-        if (models.Count == 0 || models.Any(model => !model!["id"]!.GetValue<string>().StartsWith("intel-npu/", StringComparison.Ordinal)))
+        if (models.Count == 0 || models.Any(model => model!["owned_by"]?.GetValue<string>() != "intel-npu"))
             throw new Exception("Intel NPU models were not exposed by the unified proxy: " + models.ToJsonString());
-        using var directProps = await client.GetAsync($"http://127.0.0.1:{intel.BackendPort}/props");
-        using var routedProps = await client.GetAsync($"http://127.0.0.1:{config.Port}/props");
-        if (directProps.StatusCode != routedProps.StatusCode) throw new Exception("Model-less props must route to the Intel NPU server when it is the only llama backend.");
-        using var missing = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/models/load", new { model = "intel-npu/missing" });
+        using var missing = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/models/load", new { model = "missing" });
         if (missing.StatusCode != System.Net.HttpStatusCode.NotFound) throw new Exception("Unknown Intel NPU model must be rejected.");
         if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_INFERENCE") == "1")
         {
-            var modelName = models[0]!["id"]!.GetValue<string>();
+            var requestedName = Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_MODEL");
+            var modelName = requestedName ?? models[0]!["id"]!.GetValue<string>();
             using var inferenceTimeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
-            using var response = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/v1/chat/completions", new { model = modelName, messages = new[] { new { role = "user", content = "Say hello." } }, max_tokens = 8 }, inferenceTimeout.Token);
+            using var response = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/v1/chat/completions", new { model = modelName, messages = new[] { new { role = "user", content = "What is 2 + 3? Answer with just the number." } }, max_tokens = 128, temperature = 0 }, inferenceTimeout.Token);
             var content = await response.Content.ReadAsStringAsync(inferenceTimeout.Token);
-            if (!response.IsSuccessStatusCode || !content.Contains("choices")) throw new Exception($"Intel NPU inference failed: {response.StatusCode} {content}");
+            var reply = System.Text.Json.Nodes.JsonNode.Parse(content)?["choices"]?[0]?["message"]?["content"]?.GetValue<string>();
+            if (!response.IsSuccessStatusCode || reply?.Trim() != "5") throw new Exception($"Intel NPU inference failed: {response.StatusCode} {content}");
+            var generatedGraphs = Directory.GetFiles(Path.Combine(dataDirectory, "intel"), "graph.pbtxt", SearchOption.AllDirectories).Select(File.ReadAllText).ToArray();
+            if (!generatedGraphs.Any(graph => graph.Contains("MAX_PROMPT_LEN") && graph.Contains("512"))) throw new Exception("Generation graph did not use per-model input length.");
             Console.WriteLine("Intel NPU inference passed: " + content);
+            await intel.CheckHealthAsync();
+            var loaded = await front.GetModelStatesAsync();
+            if (loaded[modelName] != "loaded") throw new Exception("Intel NPU model must be marked loaded after inference.");
+            if (intel.ProcessId != residentProcess) throw new Exception("Model load must not restart OVMS.");
+            await intel.UpdateModelNamesAsync(new Dictionary<string, string> { [modelDirectory] = "local-minicpm" });
+            modelName = "local-minicpm";
+            if (!(await front.GetModelStatesAsync()).ContainsKey(modelName) || intel.ProcessId != residentProcess) throw new Exception("Renaming a loaded model must update its public identity without restarting OVMS.");
+            if (config.IntelOvmsIdleUnloadSeconds > 0)
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(45);
+                while (DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(1000);
+                    await intel.CheckHealthAsync();
+                    if ((await front.GetModelStatesAsync())[modelName] == "sleeping") break;
+                }
+                if ((await front.GetModelStatesAsync())[modelName] != "sleeping") throw new Exception("Intel NPU model did not idle-unload.");
+                using var resumed = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/v1/chat/completions", new { model = modelName, messages = new[] { new { role = "user", content = "What is 2 + 3? Answer with just the number." } }, max_tokens = 128, temperature = 0 }, inferenceTimeout.Token);
+                var resumedBody = await resumed.Content.ReadAsStringAsync(inferenceTimeout.Token);
+                var resumedReply = System.Text.Json.Nodes.JsonNode.Parse(resumedBody)?["choices"]?[0]?["message"]?["content"]?.GetValue<string>();
+                if (!resumed.IsSuccessStatusCode || resumedReply?.Trim() != "5") throw new Exception("Intel NPU model did not resume: " + resumedBody);
+                if (intel.ProcessId != residentProcess) throw new Exception("Idle unload and reload must not restart OVMS.");
+            }
+            using var unload = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/models/unload", new { model = modelName });
+            unload.EnsureSuccessStatusCode();
+            var unloaded = await front.GetModelStatesAsync();
+            if (unloaded[modelName] != "unloaded") throw new Exception("Intel NPU model must be marked unloaded after unload.");
+            if (intel.ProcessId != residentProcess) throw new Exception("Manual unload must not stop OVMS.");
+            await intel.UpdateModelSettingsAsync(modelDirectory, new IntelOvmsModelSettings { InputLength = 768 });
+            await front.ChangeModelAsync(modelName, true);
+            var refreshedGraphs = Directory.GetFiles(Path.Combine(dataDirectory, "intel"), "graph.pbtxt", SearchOption.AllDirectories).Select(File.ReadAllText).ToArray();
+            if (!refreshedGraphs.Any(graph => graph.Contains("MAX_PROMPT_LEN") && graph.Contains("768"))) throw new Exception("Updated model settings must generate a fresh graph after reload.");
+            await front.ChangeModelAsync(modelName, false);
+            var secondName = Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_SWITCH");
+            if (!string.IsNullOrWhiteSpace(secondName))
+            {
+                await front.ChangeModelAsync(modelName, true);
+                await front.ChangeModelAsync(secondName, true);
+                if (intel.ProcessId != residentProcess || intel.ActiveModel != secondName)
+                    throw new Exception("Switching Intel models must keep the OVMS process running.");
+                await front.ChangeModelAsync(secondName, false);
+            }
         }
         Console.WriteLine($"Intel NPU server and unified catalog passed: {models.Count} models.");
     }
@@ -420,19 +576,35 @@ try
     await File.WriteAllTextAsync(Path.Combine(npuFolder, "tokenizer.json"), "{}");
     var completeNpu = (await npuLibrary.ScanAsync(Path.Combine(directory, "models"))).Single();
     Check(completeNpu.HasTokenizer && completeNpu.SizeBytes == 18 && completeNpu.Path == Path.Combine(directory, "models", "npu-model"), "NPU scan must group snapshot weights under the model directory.");
+    var embeddingFolder = Path.Combine(directory, "models", "vector-model");
+    Directory.CreateDirectory(embeddingFolder);
+    await File.WriteAllTextAsync(Path.Combine(embeddingFolder, "model.q4nx"), "weights");
+    await File.WriteAllTextAsync(Path.Combine(embeddingFolder, "config.json"), "{\"pipeline_tag\":\"feature-extraction\"}");
+    Check((await npuLibrary.ScanAsync(Path.Combine(directory, "models"))).Single(model => model.NativeName == "vector-model").IsEmbeddingModel, "FastFlowLM local metadata must identify embedding models.");
     await File.WriteAllTextAsync(Path.Combine(directory, "model_list.json"), "{\"models\":{\"family\":{\"normal\":{\"name\":\"npu-model\"},\"quick\":{\"name\":\"npu-model\",\"label\":[\"single-turn\"]}},\"d3\":{\"flash\":{\"name\":\"D3-Flash-NPU2\",\"label\":[\"decision\"]}}}}");
     var mappings = await FastFlowLmModelMappings.LoadAsync(new AppSettings { FastFlowLmExePath = Path.Combine(directory, "flm.exe"), FastFlowLmModelsDirectory = Path.Combine(directory, "models"), FastFlowLmModelNames = new() { [completeNpu.Path] = "alias" } });
     Check(mappings.Single().Name == "alias" && mappings.Single().Tag == "family:normal", "NPU mappings must prefer the normal model and expose its alias.");
+    await File.WriteAllTextAsync(Path.Combine(embeddingFolder, "config.json"), "{}");
+    await File.WriteAllTextAsync(Path.Combine(directory, "model_list.json"), "{\"models\":{\"vector-family\":{\"300m\":{\"name\":\"vector-model\",\"label\":[\"embedding\"]}},\"family\":{\"normal\":{\"name\":\"npu-model\"}}}}");
+    var embeddingMappings = await FastFlowLmModelMappings.LoadAsync(new AppSettings { FastFlowLmExePath = Path.Combine(directory, "flm.exe"), FastFlowLmModelsDirectory = Path.Combine(directory, "models"), FastFlowLmModelNames = new() { [embeddingFolder] = "vector-alias" } });
+    var embeddingMapping = embeddingMappings.Single(item => item.Name == "vector-alias");
+    Check(embeddingMapping.IsEmbedding && embeddingMapping.Tag == "vector-family:300m", "FLM embedding aliases must retain their backend tag and type from the catalog label.");
+    var embeddingCatalog = UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[]}")!.AsObject(), [embeddingMapping]);
+    Check(embeddingCatalog["data"]![0]!["type"]!.GetValue<string>() == "embed", "Unified catalog must identify FLM embedding models.");
+    await File.WriteAllTextAsync(Path.Combine(directory, "model_list.json"), "{\"models\":{\"family\":{\"normal\":{\"name\":\"npu-model\"},\"quick\":{\"name\":\"npu-model\",\"label\":[\"single-turn\"]}},\"d3\":{\"flash\":{\"name\":\"D3-Flash-NPU2\",\"label\":[\"decision\"]}}}}");
     var decisionFolder = Path.Combine(directory, "models", "D3-Flash-NPU2");
     Directory.CreateDirectory(decisionFolder);
     await File.WriteAllTextAsync(Path.Combine(decisionFolder, "model.q4nx"), "weights");
     var decisionMappings = await FastFlowLmModelMappings.LoadAsync(new AppSettings { FastFlowLmExePath = Path.Combine(directory, "flm.exe"), FastFlowLmModelsDirectory = Path.Combine(directory, "models") });
     Check(decisionMappings.Single(item => item.Tag == "d3:flash").IsDecision, "Decision capability must come from the FLM catalog.");
     Check(UnifiedModelRouting.Resolve("gpu-model", "/v1/completion", ["gpu-model"], mappings) == ModelBackend.Gpu, "Singular completion must route by model.");
-    Check(UnifiedModelRouting.Resolve("intel-npu/gpu-model", "/v1/completion", ["gpu-model"], mappings, ["intel-npu/gpu-model"]) == ModelBackend.IntelNpu, "Intel NPU models must route independently of GPU models with the same name.");
-    var intelCatalog = System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"gpu-model\",\"status\":{\"value\":\"loaded\"}}]}")!.AsObject();
+    Check(UnifiedModelRouting.Resolve("intel-model", "/v1/completion", ["gpu-model"], mappings, ["intel-model"]) == ModelBackend.IntelNpu, "Intel NPU models must route by their model name.");
+    try { UnifiedModelRouting.Resolve("gpu-model", "/v1/completion", ["gpu-model"], mappings, ["gpu-model"]); throw new Exception("GPU and Intel model names must not be ambiguous."); } catch (InvalidDataException) { }
+    try { UnifiedModelRouting.Resolve("alias", "/v1/embeddings", [], mappings, ["alias"]); throw new Exception("AMD and Intel model names must not be ambiguous."); } catch (InvalidDataException) { }
+    var intelCatalog = System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"intel-model\",\"status\":{\"value\":\"loaded\"}}]}")!.AsObject();
     var withIntel = UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"gpu-model\"}]}")!.AsObject(), mappings, intelResponse: intelCatalog);
-    Check(withIntel["data"]!.AsArray().Any(entry => entry!["id"]!.GetValue<string>() == "intel-npu/gpu-model" && entry["status"]!["value"]!.GetValue<string>() == "loaded"), "Intel NPU catalog must expose namespaced models and preserve status.");
+    Check(withIntel["data"]!.AsArray().Any(entry => entry!["id"]!.GetValue<string>() == "intel-model" && entry["status"]!["value"]!.GetValue<string>() == "loaded"), "Intel NPU catalog must expose unprefixed models and preserve status.");
+    try { UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"intel-model\"}]}")!.AsObject(), mappings, intelResponse: intelCatalog); throw new Exception("Duplicate GPU and Intel model names must be rejected."); } catch (InvalidDataException) { }
     Check(UnifiedModelRouting.Resolve("alias", "/v1/chat/completions", ["gpu-model"], mappings) == ModelBackend.Npu, "NPU aliases must route to NPU.");
     Check(UnifiedModelRouting.Resolve(null, "/v1/systemone", [], mappings) == ModelBackend.Npu, "System One must route to NPU without a model name.");
     var combined = UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"object\":\"list\",\"data\":[{\"id\":\"gpu-model\",\"status\":{\"value\":\"loaded\"}}]}")!.AsObject(), mappings);
@@ -450,6 +622,17 @@ try
     var modelPath = Path.Combine(directory, "test.gguf");
     await File.WriteAllTextAsync(modelPath, "");
     var profile = new ModelProfile { Name = "test", ModelPath = modelPath, GpuLayers = 0, BatchSize = 256, MicroBatchSize = 64 };
+    var metadataPath = Path.Combine(directory, "vectors.gguf");
+    using (var writer = new BinaryWriter(File.Create(metadataPath)))
+    {
+        static void GgufString(BinaryWriter output, string text) { var bytes = System.Text.Encoding.UTF8.GetBytes(text); output.Write((ulong)bytes.Length); output.Write(bytes); }
+        writer.Write(0x46554747u); writer.Write(3u); writer.Write(0ul); writer.Write(1ul);
+        GgufString(writer, "general.name"); writer.Write(8u); GgufString(writer, "Qwen3 Embedding 0.6B");
+    }
+    var gpuEmbedding = (await new ModelLibraryService().ScanAsync(directory)).Single(model => model.Path == metadataPath);
+    Check(gpuEmbedding.IsEmbeddingModel && !gpuEmbedding.IsGenerationModel, "GGUF metadata must identify embedding models regardless of filename.");
+    var embeddingPreset = ModelProfileService.RenderPreset([new ModelProfile { Name = "vector-alias", ModelPath = metadataPath }], new AppSettings(), new HashSet<string>(StringComparer.OrdinalIgnoreCase) { metadataPath });
+    Check(embeddingPreset.Contains("embedding = true"), "GPU embedding profiles must enable llama-server embedding mode.");
     var service = new ModelProfileService(directory);
     var settingsService = new SettingsService(directory);
     var defaults = await settingsService.LoadAsync();

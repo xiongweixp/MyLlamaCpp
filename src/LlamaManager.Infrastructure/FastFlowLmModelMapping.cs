@@ -3,7 +3,7 @@ using LlamaManager.Domain;
 
 namespace LlamaManager.Infrastructure;
 
-public sealed record FastFlowLmModelMapping(string Name, string Tag, string Path, bool IsDecision = false);
+public sealed record FastFlowLmModelMapping(string Name, string Tag, string Path, bool IsDecision = false, bool IsEmbedding = false);
 
 public static class FastFlowLmModelMappings
 {
@@ -12,7 +12,7 @@ public static class FastFlowLmModelMappings
         var catalogPath = Path.Combine(Path.GetDirectoryName(settings.FastFlowLmExePath)!, "model_list.json");
         await using var stream = File.OpenRead(catalogPath);
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: token);
-        var catalog = new Dictionary<string, List<(string Tag, bool SingleTurn, bool IsDecision)>>(StringComparer.OrdinalIgnoreCase);
+        var catalog = new Dictionary<string, List<(string Tag, bool SingleTurn, bool IsDecision, bool IsEmbedding)>>(StringComparer.OrdinalIgnoreCase);
         foreach (var family in document.RootElement.GetProperty("models").EnumerateObject())
         foreach (var variant in family.Value.EnumerateObject())
         {
@@ -20,7 +20,8 @@ public static class FastFlowLmModelMappings
             if (!catalog.TryGetValue(directory, out var tags)) catalog[directory] = tags = new();
             bool singleTurn = variant.Value.TryGetProperty("label", out var labels) && labels.ValueKind == JsonValueKind.Array && labels.EnumerateArray().Any(label => label.ValueKind == JsonValueKind.String && label.GetString() == "single-turn");
             bool isDecision = labels.ValueKind == JsonValueKind.Array && labels.EnumerateArray().Any(label => label.ValueKind == JsonValueKind.String && label.GetString() == "decision");
-            tags.Add((family.Name + ":" + variant.Name, singleTurn, isDecision));
+            var tag = family.Name + ":" + variant.Name;
+            tags.Add((tag, singleTurn, isDecision, EmbeddingModelDetector.ByName(tag) || EmbeddingModelDetector.ByName(directory) || EmbeddingModelDetector.JsonIndicatesEmbedding(variant.Value)));
         }
         var models = await new FastFlowLmModelLibrary().ScanAsync(settings.FastFlowLmModelsDirectory, token);
         var mappings = new List<FastFlowLmModelMapping>();
@@ -33,7 +34,8 @@ public static class FastFlowLmModelMappings
             if (candidates.Length != 1) continue;
             string? saved = settings.FastFlowLmModelNames?.FirstOrDefault(pair => string.Equals(pair.Key, model.Path, StringComparison.OrdinalIgnoreCase)).Value;
             mappings.Add(new(string.IsNullOrWhiteSpace(saved) ? model.NativeName : saved, candidates[0], model.Path,
-                tags.First(tag => string.Equals(tag.Tag, candidates[0], StringComparison.OrdinalIgnoreCase)).IsDecision));
+                tags.First(tag => string.Equals(tag.Tag, candidates[0], StringComparison.OrdinalIgnoreCase)).IsDecision,
+                model.IsEmbeddingModel || tags.First(tag => string.Equals(tag.Tag, candidates[0], StringComparison.OrdinalIgnoreCase)).IsEmbedding));
         }
         if (mappings.GroupBy(m => m.Name, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1) ||
             mappings.Any(m => mappings.Any(other => other.Path != m.Path && string.Equals(other.Tag, m.Name, StringComparison.OrdinalIgnoreCase))))

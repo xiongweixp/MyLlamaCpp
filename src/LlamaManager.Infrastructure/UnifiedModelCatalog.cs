@@ -31,11 +31,12 @@ public static class UnifiedModelCatalog
                 if (entry is not JsonObject model || model["id"]?.GetValue<string>() is not string id || string.IsNullOrWhiteSpace(id))
                     throw new InvalidDataException("Intel NPU 模型列表包含无效名称。");
                 var copy = (JsonObject)model.DeepClone();
-                var name = "intel-npu/" + id;
+                var name = id;
                 if (!names.Add(name)) throw new InvalidDataException("模型名称重复：" + name);
                 copy["id"] = name;
                 copy["owned_by"] = "intel-npu";
-                copy["type"] = GetModelType(id, decisionModels);
+                var existingType = model["type"] is JsonValue existing && existing.TryGetValue<string>(out var value) ? value : null;
+                copy["type"] = GetModelType(id, decisionModels, existingType);
                 entries.Add(copy);
             }
         }
@@ -44,7 +45,7 @@ public static class UnifiedModelCatalog
             if (string.IsNullOrWhiteSpace(model.Name) || names.Contains(model.Tag) || !names.Add(model.Name))
                 throw new InvalidDataException("GPU 和 NPU 模型名称重复，请修改模型名称。");
             var nativeName = Path.GetFileName(Path.TrimEndingDirectorySeparator(model.Path));
-            entries.Add(new JsonObject { ["id"] = model.Name, ["object"] = "model", ["type"] = GetModelType(nativeName, decisionModels), ["owned_by"] = "fastflowlm", ["status"] = new JsonObject { ["value"] = loadedNpuTags == null ? "unknown" : loadedNpuTags.Contains(model.Tag) ? "loaded" : "unloaded" } });
+            entries.Add(new JsonObject { ["id"] = model.Name, ["object"] = "model", ["type"] = GetModelType(nativeName, decisionModels, model.IsEmbedding ? "embed" : null), ["owned_by"] = "fastflowlm", ["status"] = new JsonObject { ["value"] = loadedNpuTags == null ? "unknown" : loadedNpuTags.Contains(model.Tag) ? "loaded" : "unloaded" } });
         }
         return result;
     }

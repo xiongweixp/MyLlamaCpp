@@ -39,9 +39,17 @@ dotnet build llamapanel/llamapanel.csproj -c Debug -p:Platform=x64
 
 ## NPU 推理
 
-Intel NPU 使用包含 OpenVINO 后端的 `llama-server.exe`，并需要 Intel NPU 驱动。在设置页的“NPU (Intel)”中选择程序和 GGUF 模型目录，检测通过后保存并启动服务。程序和模型目录与 GPU 配置独立，服务端口使用统一接口的端口。选择程序时会检测 OpenVINO 设备；即使当前未检测到 NPU，也可以保存配置，但启动时必须能找到 NPU。
+Intel NPU 使用 OpenVINO Model Server (`ovms.exe`)，并需要 Intel NPU 驱动。在设置页的“NPU (Intel)”中选择 OVMS 程序和 OpenVINO IR 模型库目录，保存后在模型页的“NPU (Intel) 模型”查看和加载模型。模型库目录可以是单个模型目录，也可以包含多个模型子目录；模型需要 `config.json` 和 OpenVINO XML/BIN 文件。旧版 llama-server 配置需要重新选择 OVMS 和模型目录。
 
-统一接口的 `/v1/models` 将 Intel NPU 模型列为 `intel-npu/<模型名>`，调用和加载时使用完整名称，例如 `intel-npu/my-model`。GPU、AMD NPU 和 Intel NPU 共用统一接口；切换后端会释放之前后端的模型。NPU 首次加载可能需要编译模型，耗时取决于模型和驱动。
+统一接口的 `/v1/models` 使用 Intel NPU 模型的显示名称，默认是目录名。可在模型列表中重命名或复制名称，不会改动模型目录；重命名后客户端应使用新名称。不同引擎的模型名称必须唯一，冲突时请修改其中一个模型名称。OVMS 随服务启动并常驻，按需加载模型，一次保留一个 Intel NPU 模型；切换后端或模型会释放之前的模型，但不会重启 OVMS。首次加载可能需要编译模型，耗时取决于模型和驱动。不同模型在 NPU 上的输出正确性需要单独验证。
+
+“空闲卸载时间”设置 OVMS 的 `--idle_unload_timeout_seconds`，单位为秒，0 表示关闭。启用后模型按需加载；空闲时状态显示为“休眠中”，下一次推理会自动重新加载。该设置需要支持模型组空闲卸载的 OVMS 版本（已用 2026.5.1 测试），修改后重启服务生效。
+
+文本嵌入模型通过 `/v1/embeddings` 调用，并在模型列表中标记为“文本嵌入”。带有 pooling 配置的 OpenVINO 模型会被识别为嵌入模型。OVMS 2026.5.1 在此 NPU 上的嵌入模型重载存在驱动错误，因此嵌入模型加入 permanent 组，不会自动空闲卸载；可以手动卸载或切换模型，但同一进程重新加载若失败，需要重启服务。输入最大长度使用 Intel NPU 默认上下文设置，设为 0 时为 512；文本数组在中转服务中逐条计算并合并结果。
+
+Intel NPU 模型行的配置按钮可单独覆盖最大输入长度；嵌入模型还可覆盖 pooling 和超长截断，输入长度填 0 时继承全局设置。保存后重新加载模型生效，不会改写原始模型。OVMS 2026.5.1 在本机 NPU 上即使配置了截断也可能拒绝超长输入，请以实际响应为准。
+
+GPU 的 GGUF 模型通过元数据和名称识别嵌入用途，启动时会为其启用 llama-server 的 embedding 模式。AMD FastFlowLM 模型通过模型元数据、目录名和 FLM 模型目录标签识别；统一接口会将显示名称映射回 FLM 的实际模型 tag。自动识别依赖模型元数据或名称，具体模型的运行能力仍取决于相应引擎版本。
 
 ### AMD NPU
 
