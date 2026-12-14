@@ -82,7 +82,7 @@
                     <StackPanel Orientation="Horizontal" Margin="-24,0,0,0">
                         <RadioButton x:Name="GpuTab" Content="GPU" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" IsChecked="True" Checked="SettingsTab_Checked" />
                         <RadioButton x:Name="AmdNpuTab" Content="NPU (AMD)" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="SettingsTab_Checked" />
-                        <RadioButton x:Name="IntelNpuTab" Content="NPU (Intel)" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Checked="SettingsTab_Checked" />
+                        <RadioButton x:Name="IntelNpuTab" Content="NPU (Intel)" GroupName="SettingsTabs" Style="{StaticResource SettingsTabStyle}" Visibility="Collapsed" Checked="SettingsTab_Checked" />
                     </StackPanel>
                     <StackPanel x:Name="GpuSettingsContent" Spacing="18" Margin="0,16,0,0">
                     <StackPanel Spacing="4">

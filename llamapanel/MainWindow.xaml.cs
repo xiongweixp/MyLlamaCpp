@@ -30,6 +30,8 @@ public sealed partial class MainWindow : Window
     private readonly UnifiedProxy unifiedProxy;
     private bool settingsLoaded;
     private bool scanningModels;
+    private bool intelNpuDetected;
+    private bool intelNpuModelsConfigured;
     private int versionProbeGeneration;
     private int flmVersionProbeGeneration;
     private int intelNpuProbeGeneration;
@@ -850,7 +852,11 @@ public sealed partial class MainWindow : Window
                 if (name.Contains("AMD", StringComparison.OrdinalIgnoreCase) || id.Contains("VEN_1022", StringComparison.OrdinalIgnoreCase))
                     AmdNpuTab.Visibility = Visibility.Visible;
                 if (name.Contains("Intel", StringComparison.OrdinalIgnoreCase) || id.Contains("VEN_8086", StringComparison.OrdinalIgnoreCase))
+                {
+                    intelNpuDetected = true;
                     IntelNpuTab.Visibility = Visibility.Visible;
+                    IntelNpuModelsTab.Visibility = intelNpuModelsConfigured ? Visibility.Visible : Visibility.Collapsed;
+                }
             }
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or InvalidOperationException or System.Runtime.InteropServices.COMException)
@@ -1145,7 +1151,8 @@ public sealed partial class MainWindow : Window
             }
             bool npuConfigured = !string.IsNullOrWhiteSpace(settings.FastFlowLmExePath) && !string.IsNullOrWhiteSpace(settings.FastFlowLmModelsDirectory);
             NpuModelsTab.Visibility = npuConfigured ? Visibility.Visible : Visibility.Collapsed;
-            bool intelConfigured = !string.IsNullOrWhiteSpace(settings.IntelNpuModelsDirectory);
+            intelNpuModelsConfigured = !string.IsNullOrWhiteSpace(settings.IntelNpuModelsDirectory);
+            bool intelConfigured = intelNpuDetected && intelNpuModelsConfigured;
             IntelNpuModelsTab.Visibility = intelConfigured ? Visibility.Visible : Visibility.Collapsed;
             if (!npuConfigured && NpuModelsTab.IsChecked == true) GpuModelsTab.IsChecked = true;
             if (!intelConfigured && IntelNpuModelsTab.IsChecked == true) GpuModelsTab.IsChecked = true;

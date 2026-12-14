@@ -29,6 +29,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
     private long lastActivity;
     private bool hadRequest;
     private bool activeModelOverrides;
+    private string? activeEmbeddingTag;
     public bool IsRunning => listener?.IsListening == true;
     public int ProxyPort => settings?.FastFlowLmPort ?? 0;
     public event Action<string>? LogLine;
@@ -65,11 +66,13 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
     public async Task<IReadOnlySet<string>> GetLoadedModelTagsAsync(CancellationToken token = default)
     {
         int port;
+        string? embeddingTag;
         await lifecycle.WaitAsync(token);
         try
         {
             if (process == null || process.HasExited) throw new InvalidOperationException("FLM 服务未运行。");
             port = internalPort;
+            embeddingTag = activeEmbeddingTag;
         }
         finally { lifecycle.Release(); }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -81,6 +84,8 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
             .Select(model => model.GetProperty("model").GetString())
             .Where(name => !string.IsNullOrEmpty(name)).Select(name => name!)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // FLM reports embedding models as model-faker in /api/ps.
+        if (embeddingTag != null && loaded.Remove("model-faker")) loaded.Add(embeddingTag);
         using var decisionResponse = await http.GetAsync($"http://127.0.0.1:{port}/v1/systemone/models", timeout.Token);
         if (decisionResponse.StatusCode != HttpStatusCode.NotFound)
         {
@@ -130,7 +135,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
         finally { lifecycle.Release(); }
     }
 
-    private async Task StartBackendAsync(CancellationToken token, string? modelTag = null, bool isDecision = false, string? modelPath = null)
+    private async Task StartBackendAsync(CancellationToken token, string? modelTag = null, bool isDecision = false, string? modelPath = null, bool isEmbedding = false)
     {
         do
         {
@@ -179,8 +184,9 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
                 }
                 catch (SocketException) { await Task.Delay(200, timeout.Token); }
             }
-            if (modelTag != null) await WaitForModelAsync(child, internalPort, modelTag, isDecision, timeout.Token);
+            if (modelTag != null) await WaitForModelAsync(child, internalPort, modelTag, isDecision, isEmbedding, timeout.Token);
             lock (sync) activeModelOverrides = profile?.ContextSize > 0 || profile?.PrefillChunkLength > 0;
+            activeEmbeddingTag = isEmbedding ? modelTag : null;
             LogLine?.Invoke($"FLM 已启动，内部端口 {internalPort}。");
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
@@ -198,7 +204,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
         return new InvalidOperationException($"FLM 已退出，退出码 {child.ExitCode}。" + (details.Length == 0 ? "" : "\n" + details));
     }
 
-    private async Task WaitForModelAsync(Process child, int port, string modelTag, bool isDecision, CancellationToken token)
+    private async Task WaitForModelAsync(Process child, int port, string modelTag, bool isDecision, bool isEmbedding, CancellationToken token)
     {
         while (true)
         {
@@ -214,7 +220,8 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
                 using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(probeTimeout.Token));
                 var models = json.RootElement.GetProperty(isDecision ? "data" : "models");
                 if (models.EnumerateArray().Any(model => model.TryGetProperty(isDecision ? "id" : "model", out var tag) &&
-                    string.Equals(tag.GetString(), modelTag, StringComparison.OrdinalIgnoreCase))) return;
+                    (string.Equals(tag.GetString(), modelTag, StringComparison.OrdinalIgnoreCase) ||
+                     (isEmbedding && string.Equals(tag.GetString(), "model-faker", StringComparison.OrdinalIgnoreCase))))) return;
             }
             catch (Exception ex) when (ex is HttpRequestException or JsonException or KeyNotFoundException || ex is OperationCanceledException && !token.IsCancellationRequested) { }
             await Task.Delay(250, token);
@@ -232,7 +239,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
         {
             if (!IsRunning) throw new InvalidOperationException("NPU 服务未运行。");
             StopBackend();
-            await StartBackendAsync(token, match.Tag, match.IsDecision, match.Path);
+            await StartBackendAsync(token, match.Tag, match.IsDecision, match.Path, match.IsEmbedding);
             lock (sync) { hadRequest = true; lastActivity = Stopwatch.GetTimestamp(); }
         }
         finally { lifecycle.Release(); }
@@ -408,6 +415,7 @@ public sealed class FastFlowLmProxy : IAsyncDisposable
 
     private void StopBackend()
     {
+        activeEmbeddingTag = null;
         lock (sync) activeModelOverrides = false;
         job?.Dispose(); job = null;
         if (process != null)

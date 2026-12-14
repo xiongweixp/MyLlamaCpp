@@ -264,6 +264,31 @@ if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_NPU") == "1")
     finally { await front.StopAsync(); await intel.StopAsync(); }
 }
 
+if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_EMBEDDING") == "1")
+{
+    using var gpu = new ServerController();
+    await using var npu = new FastFlowLmProxy();
+    await using var front = new UnifiedProxy(gpu, npu);
+    var config = new AppSettings { FastFlowLmExePath = @"D:\fastflowLM\flm.exe", FastFlowLmModelsDirectory = @"D:\Documents\flm_models", FastFlowLmPort = 52637, Port = 52638, FastFlowLmIdleShutdownSeconds = 0 };
+    try
+    {
+        await npu.StartAsync(config);
+        await front.StartAsync(config);
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromMinutes(4) };
+        for (int i = 0; i < 2; i++)
+        {
+            using var response = await client.PostAsJsonAsync("http://127.0.0.1:52638/v1/embeddings", new { model = "Embedding-Gemma-300M-NPU2", input = "The quick brown fox jumps over the lazy dog." });
+            var content = await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode) throw new Exception($"Embedding request failed: {response.StatusCode} {content}");
+            var result = System.Text.Json.Nodes.JsonNode.Parse(content)!;
+            if (result["data"]![0]!["embedding"]!.AsArray().Count != 768) throw new Exception("Expected a 768-dimensional embedding.");
+            if (!(await npu.GetLoadedModelTagsAsync()).Contains("embed-gemma:300m")) throw new Exception("Embedding model was not reported as loaded.");
+        }
+        Console.WriteLine("NPU embedding inference and loaded status passed twice.");
+    }
+    finally { await front.StopAsync(); await npu.StopAsync(); }
+}
+
 if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_D3") == "1")
 {
     using var gpu = new ServerController();
