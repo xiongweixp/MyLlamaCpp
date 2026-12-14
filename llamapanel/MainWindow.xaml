@@ -468,7 +468,7 @@
                                     <TextBlock x:Name="IntelModelInputHint" FontSize="12" Opacity="0.7" TextWrapping="Wrap" />
                                     <StackPanel x:Name="IntelEmbeddingSettings" Spacing="18" Visibility="Collapsed">
                                         <ComboBox x:Name="IntelModelPooling" Header="Pooling" HorizontalAlignment="Stretch" AutomationProperties.Name="文本嵌入池化方式">
-                                            <ComboBoxItem Content="自动（使用模型配置）" Tag="" />
+                                            <ComboBoxItem Content="自动（使用模型配置）" Tag="default" />
                                             <ComboBoxItem Content="LAST" Tag="LAST" />
                                             <ComboBoxItem Content="MEAN" Tag="MEAN" />
                                             <ComboBoxItem Content="CLS" Tag="CLS" />

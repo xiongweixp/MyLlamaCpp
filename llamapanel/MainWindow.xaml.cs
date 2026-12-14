@@ -1388,7 +1388,7 @@ public sealed partial class MainWindow : Window
         var profile = new IntelOvmsModelSettings
         {
             InputLength = length == 0 ? null : (int)length,
-            Pooling = model.IsEmbeddingModel && pooling.Length > 0 ? pooling : null,
+            Pooling = model.IsEmbeddingModel && pooling != "default" ? pooling : null,
             Truncate = model.IsEmbeddingModel ? truncate switch { "true" => true, "false" => false, _ => null } : null
         };
         SaveModelButton.IsEnabled = false;
