@@ -160,7 +160,7 @@ public sealed class IntelOvmsController : IDisposable
         var data = new JsonArray();
         if (settings != null)
             foreach (var model in ConfiguredModels())
-                data.Add(new JsonObject { ["id"] = model.Name, ["object"] = "model", ["type"] = model.IsEmbeddingModel ? "embed" : "llm", ["status"] = new JsonObject { ["value"] = string.Equals(activeModel, model.NativeName, StringComparison.OrdinalIgnoreCase) && process is { HasExited: false } ? (settings.IntelOvmsIdleUnloadSeconds > 0 && !graphLoaded ? "sleeping" : "loaded") : string.Equals(failedModel, model.NativeName, StringComparison.OrdinalIgnoreCase) ? "failed" : "unloaded" } });
+                data.Add(new JsonObject { ["id"] = model.Name, ["object"] = "model", ["type"] = model.IsEmbeddingModel ? "embedding" : "llm", ["status"] = new JsonObject { ["value"] = string.Equals(activeModel, model.NativeName, StringComparison.OrdinalIgnoreCase) && process is { HasExited: false } ? (settings.IntelOvmsIdleUnloadSeconds > 0 && !graphLoaded ? "sleeping" : "loaded") : string.Equals(failedModel, model.NativeName, StringComparison.OrdinalIgnoreCase) ? "failed" : "unloaded" } });
         return new JsonObject { ["object"] = "list", ["data"] = data };
     }
 

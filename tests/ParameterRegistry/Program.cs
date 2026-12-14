@@ -113,7 +113,7 @@ if (Environment.GetEnvironmentVariable("LLAMAPANEL_TEST_INTEL_EMBEDDINGS") == "1
         string modelName = Path.GetFileName(Path.TrimEndingDirectorySeparator(modelDirectory));
         var list = System.Text.Json.Nodes.JsonNode.Parse(await client.GetStringAsync($"http://127.0.0.1:{config.Port}/v1/models"))!;
         var item = list["data"]!.AsArray().Single(entry => entry!["id"]!.GetValue<string>() == modelName)!;
-        if (item["type"]!.GetValue<string>() != "embed") throw new Exception("Embedding type must be exposed in the unified catalog.");
+        if (item["type"]!.GetValue<string>() != "embedding") throw new Exception("Embedding type must be exposed in the unified catalog.");
         async Task<double[]> Embed(string text)
         {
             using var response = await client.PostAsJsonAsync($"http://127.0.0.1:{config.Port}/v1/embeddings", new { model = modelName, input = text });
@@ -657,7 +657,7 @@ try
     var embeddingMapping = embeddingMappings.Single(item => item.Name == "vector-alias");
     Check(embeddingMapping.IsEmbedding && embeddingMapping.Tag == "vector-family:300m", "FLM embedding aliases must retain their backend tag and type from the catalog label.");
     var embeddingCatalog = UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[]}")!.AsObject(), [embeddingMapping]);
-    Check(embeddingCatalog["data"]![0]!["type"]!.GetValue<string>() == "embed", "Unified catalog must identify FLM embedding models.");
+    Check(embeddingCatalog["data"]![0]!["type"]!.GetValue<string>() == "embedding", "Unified catalog must identify FLM embedding models.");
     await File.WriteAllTextAsync(Path.Combine(directory, "model_list.json"), "{\"models\":{\"family\":{\"normal\":{\"name\":\"npu-model\"},\"quick\":{\"name\":\"npu-model\",\"label\":[\"single-turn\"]}},\"d3\":{\"flash\":{\"name\":\"D3-Flash-NPU2\",\"label\":[\"decision\"]}}}}");
     var decisionFolder = Path.Combine(directory, "models", "D3-Flash-NPU2");
     Directory.CreateDirectory(decisionFolder);
@@ -679,7 +679,9 @@ try
     var typed = UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"gpu-alias\"},{\"id\":\"embedding-model\",\"type\":\"embed\"}]}")!.AsObject(),
         [new FastFlowLmModelMapping("npu-alias", "d3:flash", Path.Combine(directory, "D3-Flash-NPU2"))], decisionModels: decisions,
         gpuNativeNames: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["gpu-alias"] = "StartLux-Decision-v1.1-4B-Instant-GGUF" });
-    Check(typed["data"]![0]!["type"]!.GetValue<string>() == "decision" && typed["data"]![1]!["type"]!.GetValue<string>() == "embed" && typed["data"]![2]!["type"]!.GetValue<string>() == "decision", "Types must follow native model names, preserve embedding types, and support aliases.");
+    Check(typed["data"]![0]!["type"]!.GetValue<string>() == "decision" && typed["data"]![1]!["type"]!.GetValue<string>() == "embedding" && typed["data"]![2]!["type"]!.GetValue<string>() == "decision", "Types must follow native model names, normalize legacy embedding types, and support aliases.");
+    var canonicalEmbedding = UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"vector\",\"type\":\"embedding\"}]}")!.AsObject(), []);
+    Check(canonicalEmbedding["data"]![0]!["type"]!.GetValue<string>() == "embedding", "Unified catalog must preserve the canonical embedding type.");
     try { UnifiedModelCatalog.Merge(System.Text.Json.Nodes.JsonNode.Parse("{\"data\":[{\"id\":\"alias\"}]}")!.AsObject(), mappings); throw new Exception("Duplicate names must be rejected."); }
     catch (InvalidDataException) { }
     try { UnifiedModelRouting.Resolve("alias", "/models/load", ["alias"], mappings); throw new Exception("Ambiguous models must be rejected."); }

@@ -45,12 +45,12 @@ public static class UnifiedModelCatalog
             if (string.IsNullOrWhiteSpace(model.Name) || names.Contains(model.Tag) || !names.Add(model.Name))
                 throw new InvalidDataException("GPU 和 NPU 模型名称重复，请修改模型名称。");
             var nativeName = Path.GetFileName(Path.TrimEndingDirectorySeparator(model.Path));
-            entries.Add(new JsonObject { ["id"] = model.Name, ["object"] = "model", ["type"] = GetModelType(nativeName, decisionModels, model.IsEmbedding ? "embed" : null), ["owned_by"] = "fastflowlm", ["status"] = new JsonObject { ["value"] = loadedNpuTags == null ? "unknown" : loadedNpuTags.Contains(model.Tag) ? "loaded" : "unloaded" } });
+            entries.Add(new JsonObject { ["id"] = model.Name, ["object"] = "model", ["type"] = GetModelType(nativeName, decisionModels, model.IsEmbedding ? "embedding" : null), ["owned_by"] = "fastflowlm", ["status"] = new JsonObject { ["value"] = loadedNpuTags == null ? "unknown" : loadedNpuTags.Contains(model.Tag) ? "loaded" : "unloaded" } });
         }
         return result;
     }
 
     private static string GetModelType(string nativeName, IReadOnlySet<string>? decisionModels, string? existingType = null) =>
         decisionModels?.Contains(nativeName) == true ? "decision" :
-        string.Equals(existingType, "embed", StringComparison.OrdinalIgnoreCase) ? "embed" : "llm";
+        string.Equals(existingType, "embed", StringComparison.OrdinalIgnoreCase) || string.Equals(existingType, "embedding", StringComparison.OrdinalIgnoreCase) ? "embedding" : "llm";
 }

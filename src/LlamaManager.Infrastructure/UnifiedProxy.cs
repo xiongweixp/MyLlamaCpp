@@ -162,7 +162,7 @@ public sealed class UnifiedProxy : IAsyncDisposable
         var catalog = (await JsonNode.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token))?.AsObject() ?? throw new InvalidDataException("GPU 模型列表为空。");
         if (catalog["data"] is JsonArray entries)
             foreach (var entry in entries)
-                if (entry is JsonObject item && item["id"]?.GetValue<string>() is string name && gpu.ActiveEmbeddingNames.Contains(name)) item["type"] = "embed";
+                if (entry is JsonObject item && item["id"]?.GetValue<string>() is string name && gpu.ActiveEmbeddingNames.Contains(name)) item["type"] = "embedding";
         return catalog;
     }
 
